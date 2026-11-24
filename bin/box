@@ -1887,9 +1887,10 @@ instance_is_running() {   # $1 = instance. False only on a state that says so.
 # forensics: the VM's console says why, and the box is torn down by whoever
 # called us before anyone can read it.
 wait_agent() {
-  local n="$1" i
+  local n="$1" i=0 restarted=0
   echo "box: waiting for instance agent..."
-  for i in $(seq 1 150); do
+  while [ "$i" -lt 150 ]; do
+    i=$((i + 1))
     if incus exec "$n" -- true </dev/null >/dev/null 2>&1; then return; fi
     # An instance that is no longer running will never answer, and sitting out
     # the remaining minutes buys nothing but a worse record: #266's two clones
@@ -1900,13 +1901,43 @@ wait_agent() {
     # of a start are legitimately not RUNNING yet, and 150 extra list calls to
     # catch a case this rare is the worse trade.
     if [ $((i % 15)) -eq 0 ] && ! instance_is_running "$n"; then
-      agent_forensics "$n" "$n stopped while box waited for its agent — it was never going to answer."
+      # ONE more start, for exactly one shape (#307): STOPPED before the agent
+      # ever answered, with a console incus read back empty. That is incus
+      # 6.0's reboot-then-stop (lxc/incus#4407, fixed upstream in 7.0.2 and
+      # 7.6): the guest's first-boot reboot comes back as a stop. The crew
+      # drill measured it twice in three rounds, on fresh mints only, and the
+      # second start boots. Anything else — ERROR, a guest that printed, a
+      # console box could not read — is a real failure and fails as before.
+      if [ "$restarted" -eq 0 ] && silent_stop "$n"; then
+        restarted=1
+        echo "box: $n stopped before its agent ever answered, and its console is empty —" >&2
+        echo "box: incus 6.0's reboot-then-stop (box#307, lxc/incus#4407). Starting it once more." >&2
+        if incus start "$n" </dev/null; then i=0; continue; fi
+        echo "box: ...and incus refused that start." >&2
+      fi
+      if [ "$restarted" -eq 1 ]; then
+        agent_forensics "$n" "$n stopped while box waited for its agent, again after one more start — it was never going to answer."
+      else
+        agent_forensics "$n" "$n stopped while box waited for its agent — it was never going to answer."
+      fi
       die "instance not running (inspect live: incus info $n --show-log)"
     fi
     sleep 2
   done
   agent_forensics "$n" "instance agent never came up after 5 minutes."
   die "agent unreachable (inspect live: incus console $n)"
+}
+
+# silent_stop INSTANCE — true only when incus says STOPPED (not ERROR, not an
+# unreadable state) AND 'incus console --show-log' answered with nothing on it.
+# Fails closed: every doubt is "not the #307 shape", and wait_agent then fails
+# exactly as it did before #307.
+silent_stop() {   # $1 = instance
+  local st con
+  st="$(box_state "^$1\$" | tr -d '" ')" || return 1
+  case "$st" in STOPPED|Stopped|stopped) ;; *) return 1 ;; esac
+  con="$(timeout -k 5 15 incus console "$1" --show-log </dev/null 2>/dev/null)" || return 1
+  ! grep -q '[^[:space:]]' <<<"$con"
 }
 
 # A clone must not BE its source. Incus regenerates the MAC, but /etc/machine-id
