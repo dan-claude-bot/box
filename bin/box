@@ -4148,7 +4148,7 @@ foreign_config() {
 # and the file may have set it to start with this host.
 unchecked=""
 import_ended() {
-  [ -z "$unchecked" ] || echo "box: ended before '$unchecked' was checked. If it was imported (incus list), do not start it, and remove it: incus delete $unchecked" >&2
+  [ -z "$unchecked" ] || echo "box: ended before '$unchecked' was checked. If there is a '$unchecked' now (incus list), do not start it. Look whether it is this import or somebody else's: incus config show $unchecked. Only if it is this import, remove it: incus delete $unchecked" >&2
   rm -rf -- ${own_conf:+"$own_conf"}
 }
 
@@ -4326,7 +4326,14 @@ cmd_import() {
   # the file is the file's to say. If box ends before the check, it says so.
   unchecked="$target"
   trap import_ended EXIT
-  incus import "${istore[@]}" "$file" "$target" || { unchecked=""; exit 1; }
+  # 1 is a refusal by Incus. A client that was killed may leave Incus unpacking,
+  # and the instance is in no list before that is done.
+  local rc=0 there
+  incus import "${istore[@]}" "$file" "$target" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -eq 1 ] && there="$(exact_list "$target" n)" && [ -z "$there" ]; then unchecked=""; fi
+    exit 1
+  fi
   refuse_foreign_config "$target" "$(awk '$1 == "volatile.uuid:" { print $2; exit }' <<<"$index")"
   # Re-stamp the boundary tag. user.* keys ride inside the artifact, so a box
   # export brings its template/user stamps back on its own, and a legacy

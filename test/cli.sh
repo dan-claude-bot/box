@@ -6232,7 +6232,9 @@ case "$*" in
         *) echo "Error: Failed importing backup: Failed loading profiles ($_p) for instance: Profile not found" >&2
            exit 1 ;;
       esac
-    done ;;
+    done
+    [ -z "${FAKE_IMPORT_ENDS:-}" ] || exit "$FAKE_IMPORT_ENDS" ;;
+  "list "*"--columns n") [ -z "${FAKE_LIST_DEAD:-}" ] || exit 1; echo "${FAKE_LEFT:-}" ;;
   "config device list "*)
     [ -z "${FAKE_DEVICES_DEAD:-}" ] || { echo "Error: no devices today" >&2; exit 1; }
     printf '%s\n' "${FAKE_DEVICES-}" ;;
@@ -7128,6 +7130,13 @@ import_whole() { importbox "$CLOG" "" | grep -c "ended before"; }
 check "import: ...one that went through does not" 1 "0" import_whole
 incus_refuses() { importbox "$CLOG" "" gone box-profile | grep -c "ended before"; }
 check "import: ...nor one that Incus refused" 1 "0" incus_refuses
+# Incus's client fails, and Incus may finish: it has the name, says nothing, or
+# the client was killed while Incus still unpacks.
+import_left() { FAKE_IMPORT_ENDS="$1" FAKE_LEFT="$2" FAKE_LIST_DEAD="${3:-}" importbox "$CLOG" ""; }
+check "import: a failed one that left a 'work' says so" 1 "ended before 'work' was checked" import_left 1 work
+check "import: ...and to look whose it is before it is removed" 1 "somebody else's: incus config show work" import_left 1 work
+check "import: ...so does one where Incus does not answer" 1 "ended before 'work' was checked" import_left 1 "" 1
+check "import: ...and one whose client was killed" 1 "ended before 'work' was checked" import_left 137 ""
 check "import: --force does not skip this" 1 "config raw.lxc" forced
 escapes() { printf 'user.box.origin mint\033]0;x\007\n' > "$IWORK/esc.cfg"; box_cfg_of "$IWORK/esc.cfg"; }
 box_cfg_of() { (eval "$(sed -n '/^strip_ansi()/,/^}/p;/^box_cfg()/p' "$BOX")"; FAKE_INCUS_LOG=/dev/null FAKE_CFG="$1" PATH="$ISHIM:$PATH" box_cfg work user.box.origin | od -An -c); }
