@@ -3449,7 +3449,9 @@ done
 check "cp: a name nobody asked for does not land in a directory" 1 "it holds .bashrc, not notes.md" evilpcp renamed work:notes.md .
 check "cp: ...and none of them left anything" 1 "" bash -c "ls -A '$AC/host' | grep -E '^(out4|landed|\.bashrc|\.box-cp)'"
 # A log that grows while tar reads it: tar says so and exits 1.
-mkdir "$AC/busy"; printf '#!/bin/sh\n%s "$@"; [ "$1" != -cf ] || exit 1\n' "$(command -v tar)" > "$AC/busy/tar"; chmod +x "$AC/busy/tar"
+mkdir "$AC/busy"
+# shellcheck disable=SC2016  # the $-words are the script's
+printf '#!/bin/sh\n%s "$@"; [ "$1" != -cf ] || exit 1\n' "$(command -v tar)" > "$AC/busy/tar"; chmod +x "$AC/busy/tar"
 growing() { PATH="$AC/busy:$PATH" pcp work:notes.md grew; }
 check "cp: a file that changes while it is read arrives" 0 "copied" growing
 chmod -R u+rwx "$AC"
@@ -4193,6 +4195,13 @@ case "$*" in
       exit 1
     fi ;;
   *volatile.base_image) printf '%s\n' "${FAKE_BASE_IMAGE-}" ;;
+  # The id this run gave the box, or with FAKE_TAKEN that of somebody else's.
+  "config get "*" user.box.id")
+    if [ -n "${FAKE_TAKEN:-}" ] && [ "$(grep -c 'config get .* user.box.id' "$FAKE_INCUS_LOG")" -ge "$FAKE_TAKEN" ]; then
+      echo 11111111-2222-4333-8444-555555555555
+    elif grep -q 'user\.box\.id=' "$FAKE_INCUS_LOG"; then
+      grep -o 'user\.box\.id=[0-9a-f-]*' "$FAKE_INCUS_LOG" | tail -n1 | cut -d= -f2
+    elif [ -n "${FAKE_CFG:-}" ]; then sed -n 's/^user\.box\.id //p' "$FAKE_CFG"; fi ;;
   # Both 'config get <i> <key>' and its --expanded form (#171 reads what the
   # instance will RUN with, profiles included) — the key is the last word
   # either way, so one arm answers both.
@@ -4640,6 +4649,15 @@ check "clone: a guest that has its new machine-id is handed over (#311)" 0 "take
 check "clone: ...without a restart (#311)" 1 "" grep '^incus restart' "$IDCLONE"
 check "clone: a guest that kept its source's is reset (#311)" 0 "giving the instance its own identity" idclone_old
 check "clone: ...by a restart (#311)" 0 "" grep -q '^incus restart -f w2' "$IDCLONE"
+mint_taken() { FAKE_TAKEN=1 mintbox "$MWORK/taken.log" new --name w9 --container; }
+check "mint: somebody else's box of that name is not handed over" 1 "It was left alone" mint_taken
+# Another program took the name before the handover (1), or before the reset (2).
+idclone_taken() { FAKE_TAKEN=1 idclone; }
+idclone_taken_old() { FAKE_TAKEN=2 idclone_old; }
+check "clone: somebody else's box of that name is not handed over" 1 "It was left alone" idclone_taken
+check "clone: ...and gets no new machine-id" 1 "" grep '^incus exec w2 -- sh' "$IDCLONE"
+check "clone: ...nor a restart for one" 1 "It was left alone" idclone_taken_old
+check "clone: ...no restart at all" 1 "" grep '^incus restart' "$IDCLONE"
 IDQUICK="$(mktemp -d)"; quick_limits "$IDQUICK"
 idclone_hung() { FAKE_ID_HANGS=1 SHIM_PREFIX="$IDQUICK" idclone; }
 check "clone: a guest that hangs when asked for its id is reset, not waited for (#311)" 0 "giving the instance its own identity" idclone_hung
@@ -4707,7 +4725,7 @@ rm -rf "$IDQUICK"
 # Read off the source, so that a new call cannot come in without a limit: what is
 # left is the check for the name, the copy, the import and the wait for cloud-init.
 unlimited() {
-  awk '/^(exact_list|start_again|seed_arrived|wait_agent|reset_identity|template_identity|identity_took|storage_driver|snapshot_mark|narrate_resources|keep_qemu_logs|agent_forensics|cmd_new|cmd_import)\(\) \{/ { on = 1 }
+  awk '/^(exact_list|still_ours|start_again|seed_arrived|wait_agent|reset_identity|template_identity|identity_took|storage_driver|snapshot_mark|narrate_resources|keep_qemu_logs|agent_forensics|cmd_new|cmd_import)\(\) \{/ { on = 1 }
        /^\}/ { on = 0 }
        on && !/^ *#/ && !/(echo|die|agent_forensics) .*incus/ && /(^|[ (])incus [a-z]/ && !/bounded [^ ]+ incus / { sub(/^ +/, ""); print }' "$BOX"
 }
@@ -5583,7 +5601,7 @@ rm -rf "$IDIR"
 # shellcheck disable=SC2016  # the $-strings are literals in bin/box
 check "clone identity: the reset restarts outright, after a sync (#311)" 0 "" bash -c '
   fn="$(awk "/^reset_identity\(\) \{/,/^\}/" "$1")"
-  grep -A1 -- "bounded 60 incus exec .* -- sync" <<<"$fn" | grep -qF "incus restart -f" && ! grep -q "restart --timeout" <<<"$fn"' _ "$BOX"
+  grep -A2 -- "bounded 60 incus exec .* -- sync" <<<"$fn" | grep -qF "incus restart -f" && ! grep -q "restart --timeout" <<<"$fn"' _ "$BOX"
 # ---------------------------------------------------------------------------
 # One STOPPED is not the end (#307), driven: the real wait_agent against a stub
 # whose state is a script. Each 'list' takes the next word of FAKE_STATES (the
@@ -5601,6 +5619,7 @@ case "$1" in
         read -r now rest < "$WSTATE/states" || now=""
         [ -z "$rest" ] || echo "$rest" > "$WSTATE/states"
         echo "$now" > "$WSTATE/now"; echo "$now" ;;
+  config) cat "$WSTATE/id" ;;
   start) [ -z "${FAKE_START_FAILS:-}" ] || { echo "Error: no" >&2; exit 1; }
          echo "${FAKE_AFTER_START:-RUNNING}" > "$WSTATE/states"; echo 0 > "$WSTATE/execs" ;;
   exec) n=$(( $(cat "$WSTATE/execs") + 1 )); echo "$n" > "$WSTATE/execs"
@@ -5612,14 +5631,14 @@ printf '#!/bin/sh\nexit 0\n' > "$WDIR/sleep"
 chmod +x "$WDIR/incus" "$WDIR/sleep"
 waits() {   # waits "<states>" [VAR=val ...] — wait_agent, out of bin/box
   local st="$1"; shift
-  mkdir -p "$WDIR/s"; : > "$WDIR/s/log"; echo "$st" > "$WDIR/s/states"; echo NONE > "$WDIR/s/now"; echo 0 > "$WDIR/s/execs"
+  mkdir -p "$WDIR/s"; : > "$WDIR/s/log"; echo "${THERE-b-1}" > "$WDIR/s/id"; echo "$st" > "$WDIR/s/states"; echo NONE > "$WDIR/s/now"; echo 0 > "$WDIR/s/execs"
   # shellcheck disable=SC2016  # expands in the child shell, by design
   env PATH="$WDIR:$PATH" WSTATE="$WDIR/s" "$@" bash -c '
     set -euo pipefail
     die() { echo "box: $*" >&2; exit 1; }
     agent_forensics() { echo "FORENSICS: $2" >&2; echo FORENSICS >> "$WSTATE/log"; }
-    started_again=0
-    for f in exact_list exact_state bounded instance_is_running stays_down start_again wait_agent; do
+    started_again=0 made_id=b-1 remote="${REMOTE:-}"
+    for f in still_ours exact_list exact_state bounded instance_is_running stays_down start_again wait_agent; do
       eval "$(awk "/^$f\(\) \{/,/^\}/" "$1" | sed "s/bounded 15 /bounded 1 /; s/SECONDS + 300/SECONDS + ${FAKE_MINUTES:-300}/")"
     done
     wait_agent "${NAME:-work}"
@@ -5660,6 +5679,14 @@ check "wait_agent: an extra start that Incus refuses fails the same way (#307)" 
   "stopped while box waited for its agent" waits "STOPPED" FAKE_START_FAILS=1
 check "wait_agent: a box in ERROR gets that one start too (#307)" 1 "box: instance not running" waits "ERROR" FAKE_AFTER_START=ERROR
 check "wait_agent: ...one (#307)" 0 "1" starts_made
+# Another program removed the box meanwhile and made one of the same name.
+taken() { THERE="$1" waits "STOPPED" FAKE_ANSWERS=1; }
+check "wait_agent: somebody else's box of that name is not started" 1 "It was left alone. Look at it: box info work" taken b-2
+check "wait_agent: ...no start at all" 1 "0" starts_made
+check "wait_agent: nor when Incus names no id" 1 "It was left alone" taken ""
+check "wait_agent: ...no start at all" 1 "0" starts_made
+taken_up() { THERE=b-2 waits "RUNNING" FAKE_ANSWERS=1 REMOTE=lab: NAME=lab:work FAKE_FILTER='lab:^work$'; }
+check "wait_agent: one that runs is not handed over" 1 "box info work --remote lab" taken_up
 rm -rf "$WDIR"
 # Only a box this run made may get that start: every caller sits in new, import
 # or reset_identity, and start_again has the one caller.
@@ -5947,6 +5974,11 @@ case "$*" in
   "config show "*)
     [ -n "${FAKE_VOLATILE:-}" ] && grep -q '^incus import ' "$FAKE_INCUS_LOG" || exit 1
     printf 'config:\n  volatile.eth0.hwaddr: 00:16:3e:2f:11:aa\n  volatile.vsock_id: "77"\n' ;;
+  # The id this run gave the box, or with FAKE_TAKEN that of somebody else's.
+  "config get "*" user.box.id")
+    if [ -n "${FAKE_TAKEN:-}" ] && [ "$(grep -c 'config get .* user.box.id' "$FAKE_INCUS_LOG")" -ge "$FAKE_TAKEN" ]; then
+      echo 11111111-2222-4333-8444-555555555555
+    else grep -o 'user\.box\.id=[0-9a-f-]*' "$FAKE_INCUS_LOG" | tail -n1 | cut -d= -f2; fi ;;
   "config get "*)
     [ -n "${FAKE_CFG:-}" ] || exit 0
     key="$*"; key="${key##* }"
@@ -6066,6 +6098,8 @@ CFG
 ILOG="$IWORK/import.log"
 check "import: a shimmed 'box import' runs to completion (#131)" 0 "imported work" \
   importbox "$ILOG" "$MINTED_ART"
+import_taken() { FAKE_TAKEN=1 importbox "$IWORK/taken.log" "$MINTED_ART"; }
+check "import: somebody else's box of that name is not handed over" 1 "It was left alone" import_taken
 check "import: records WHEN the box landed here, UTC ISO 8601 (#131)" 0 "" \
   import_set "$ILOG" 'user\.box\.imported\.last=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z'
 check "import: records WHICH box version performed the import (#131)" 0 "" \

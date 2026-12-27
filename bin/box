@@ -2063,6 +2063,19 @@ stays_down() {   # $1 = instance
   done
 }
 
+# The user.box.id of the box that this run made. While box waits, another program
+# may remove that box and make one of the same name, and that one is not ours to
+# start, to restart or to hand over. Asked again before each of these. Not known
+# on a host without a UUID source: nothing to compare then.
+made_id=""
+still_ours() {   # $1 = instance
+  local now
+  [ -n "$made_id" ] || return 0
+  now="$(bounded 15 incus config get "$1" user.box.id </dev/null 2>/dev/null)" || now=""
+  [ "$now" = "$made_id" ] \
+    || die "box cannot see that '${1##*:}' is still the box this run made: another one may have its name now. It was left alone. Look at it: box info ${1##*:}${remote:+ --remote ${remote%:}}"
+}
+
 # The one extra start (#307). On a new VM's first reboot Incus 6.0 sometimes
 # stops it and never starts it again (lxc/incus#4407). Once per run of box, and
 # only from wait_agent, whose callers all wait for an instance this same run
@@ -2074,6 +2087,7 @@ start_again() {   # $1 = instance. True when there is something to wait for.
   started_again=1
   # Evidence first: the start below moves this boot's qemu.log aside.
   agent_forensics "$1" "$1 stopped during its first boot and stayed stopped. Starting it once more (#307)."
+  still_ours "$1"
   bounded 600 incus start "$1" </dev/null >&2 || instance_is_running "$1"
 }
 
@@ -2119,7 +2133,7 @@ wait_agent() {
     # The clock ends it too, because a call that hangs takes 15 seconds. It is
     # read only here, so everything called in this loop needs a limit of its own.
     [ "$SECONDS" -lt "$end" ] || break
-    if bounded 15 incus exec "$n" -- true </dev/null >/dev/null 2>&1; then return; fi
+    if bounded 15 incus exec "$n" -- true </dev/null >/dev/null 2>&1; then still_ours "$n"; return; fi
     # An instance that is no longer running will never answer, and sitting out
     # the remaining minutes buys nothing but a worse record: #266's two clones
     # each burned the full five before saying anything at all, and criterion 1
@@ -2169,6 +2183,7 @@ reset_identity() {
   # minute (#311), and nobody has worked in it yet: so write out what it holds,
   # and restart it outright.
   bounded 60 incus exec "$i" -- sync </dev/null >/dev/null 2>&1 || true
+  still_ours "$i"
   bounded 600 incus restart -f "$i" </dev/null || exit 1
   wait_agent "$i"
 }
@@ -2808,6 +2823,7 @@ cmd_new() {
     local bid; bid="$(box_id || true)"
     [ -z "$bid" ] || restamp+=(user.box.id="$bid")
     bounded 60 incus config set "$instance" "${restamp[@]}" || exit 1
+    made_id="$bid"
     # Cleared, not set-to-empty: an empty value is still a key, and a reader
     # that greps the config would find it. Tolerated failure because the source
     # may predate the stamp and never have carried the key at all — a clone
@@ -3021,6 +3037,7 @@ cmd_new() {
       # Not a wedge: incus refused and said why on stderr, right above.
       die "incus launch failed (exit $rc)"
     fi
+    made_id="$bid"
     # The one field the launch line could not know: 'user.box.image' above is
     # the ALIAS, and an alias on a moving remote is not a reproducible fact.
     # Incus resolves it during the launch and records what it landed on in
@@ -4187,6 +4204,7 @@ cmd_import() {
   # imported box is never observable — not for a second, not by a concurrent
   # 'box info' — without the record of how it got here.
   bounded 60 incus config set "$target" "${istamp[@]}" || exit 1
+  made_id="$bid"
   # No id could be drawn, so the artifact's rode in unchallenged. Unset it for
   # the reason the clone path unsets its inherited one: the source box may be
   # alive, and an id two boxes share is worse than an id one box lacks.
