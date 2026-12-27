@@ -3808,6 +3808,8 @@ for c in "rm work --force" "info work" "snapshot rm work authed --force" "down w
   check "an Incus that does not answer is not a missing box: box $c (#307)" 1 "the incus daemon is not answering" \
     env PATH="$RDIR/down:$PATH" "$BOX" $c
 done
+check "snapshot rm: one word with an Incus that does not answer is no usage error (#308)" 1 "the incus daemon is not answering" \
+  env PATH="$RDIR/down:$PATH" "$BOX" snapshot rm work
 check "...and Incus's own line is in the message, as for a mistyped --remote (#307)" 1 "not answering (Error: no daemon) — diagnose it" \
   env PATH="$RDIR/down:$PATH" "$BOX" info work --remote nope
 check "...and with a --remote it is that remote that is asked (#307)" 1 "no such box: work" \
@@ -4886,6 +4888,7 @@ printf '#!/bin/bash\n[[ "$*" != ${FAKE_HANGS_ON}* ]] || { /bin/sleep 6; exit 0; 
 hung_on() { FAKE_HANGS_ON="$1" SHIM_PREFIX="$IDQUICK" idclone; }
 hung_reset() { FAKE_OLD_ID=1 hung_on "restart -f"; }
 check "clone: a start that never returns is ended, and said (#307)" 1 "'incus start' was ended" hung_on "start w2"
+check "clone: ...and the box that is left is named, with the way out" 1 "Remove it: box rm w2" hung_on "start w2"
 check "clone: ...so is a config call (#307)" 1 "'incus config' was ended" hung_on "config set w2"
 check "clone: ...and the restart of the reset (#307)" 1 "'incus restart' was ended" hung_reset
 rm "$IDQUICK/timeout"

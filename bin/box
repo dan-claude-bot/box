@@ -2141,6 +2141,11 @@ still_ours() {   # $1 = instance
 # made: 'new' (mint and clone), 'import', and reset_identity inside those two.
 # Never for a box that was there before.
 started_again=0
+not_started() {   # $1 = the instance this run made
+  local b="${1##*:}"
+  die "$b is here, but it did not start, for the reason above. Look at it: box info $b$at_remote. Remove it: box rm $b$at_remote"
+}
+
 start_again() {   # $1 = instance. True when there is something to wait for.
   [ "$started_again" -eq 0 ] || return 1
   started_again=1
@@ -2261,7 +2266,7 @@ reset_identity() {
   # and restart it outright.
   bounded 60 incus exec "$i" -- sync </dev/null >/dev/null 2>&1 || true
   still_ours "$i"
-  bounded 600 incus restart -f "$i" </dev/null || exit 1
+  bounded 600 incus restart -f "$i" </dev/null || not_started "$i"
   wait_agent "$i"
 }
 
@@ -2915,7 +2920,7 @@ cmd_new() {
     fi
     leave_devices "$instance"
     template_identity "$instance" || true
-    bounded 600 incus start "$instance" </dev/null || exit 1
+    bounded 600 incus start "$instance" </dev/null || not_started "$instance"
     wait_agent "$instance"
     seed_arrived "$instance"
     if identity_took "$instance"; then
@@ -4471,7 +4476,7 @@ cmd_import() {
     bounded 60 incus config unset "$target" "$k" </dev/null || exit 1
   done < <(awk -F: '/^ *volatile\.(.*\.hwaddr|vsock_id):/ { gsub(/ /, "", $1); print $1 }' <<<"$config")
   leave_devices "$target"
-  bounded 600 incus start "$target" </dev/null || exit 1
+  bounded 600 incus start "$target" </dev/null || not_started "$target"
   wait_agent "$target"
   # The same trust boundary as a clone: the artifact's machine-id rides in
   # its disk, and the box it was exported from may still exist somewhere. A
@@ -4991,8 +4996,9 @@ snap_rm=0
 if [ "$cmd" = snapshot ] && [ "${args[0]:-}" = rm ]; then
   if [ "${#args[@]}" -ge 3 ]; then
     snap_rm=1; args=("${args[@]:1}")
-  elif ! (resolve_box rm) >/dev/null 2>&1; then
-    usage_error "usage: box snapshot rm <box> <label> [--force]"
+  elif ! said="$(resolve_box rm 2>&1)"; then
+    case "$said" in *"no such box"*) usage_error "usage: box snapshot rm <box> <label> [--force]" ;; esac
+    printf '%s\n' "$said" >&2; exit 1
   fi
 fi
 
