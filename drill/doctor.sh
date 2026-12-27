@@ -911,6 +911,36 @@ if [ -n "$grants" ]; then
   done <<<"$grants"
 fi
 
+# --- Cards of 'box gpu': said only where one is kept, or a box has one -------
+gpu_sh="$(dirname "$0")/../host/gpu.sh"
+gpu_cards="$(bash "$gpu_sh" list 2>/dev/null)"
+gpu_held=""; [ -z "$gpu_cards" ] || gpu_held="$(bash "$gpu_sh" holders 2>/dev/null)" || no "Incus does not say which boxes have a card"
+if grep -qE '^[^|]*\|[^|]*\|[^|]*\|1\|' <<<"$gpu_cards" || grep -q '|gpu|' <<<"$gpu_held"; then
+  head_ "Graphics cards"
+  while IFS='|' read -r g_card _ g_driver g_kept _ g_why; do
+    g_with="$(awk -F'|' -v slot="${g_card%.*}." 'index($7, slot) == 1 { print $2 }' <<<"$gpu_held" | paste -sd' ')"
+    case "$g_with" in *' '*)
+      no "$g_card is in more than one box: $g_with. Started together, one loses it or the host hangs"
+      inf "fix:  stop them, then for all but one:  box incus <box> -- config device remove {} gpu" ;;
+    esac
+    if [ -z "$g_kept" ]; then
+      [ -z "$g_with" ] || inf "$g_card is in $g_with by hand: Incus gives it to the host at each stop (box gpu)"
+    elif [ -n "$g_why" ]; then no "$g_card was given to boxes, but $g_why"
+    elif [ "$g_driver" != vfio-pci ]; then
+      no "$g_card was given to boxes, but its driver is ${g_driver:-none}: starting a box with it could hang the host"
+      inf "see:  systemctl status box-gpu"
+      inf "fix:  box gpu give ${g_with:-<box>} ${g_card#0000:}   (or: box gpu take ${g_card#0000:})"
+    else ok "$g_card is kept for boxes (now: ${g_with:-none})"; fi
+  done <<<"$gpu_cards"
+  if grep -qE '^[^|]*\|[^|]*\|[^|]*\|1\|' <<<"$gpu_cards"; then
+    is="$(systemctl is-enabled box-gpu.service 2>/dev/null)" || true
+    [ "$is" = enabled ] || { no "box-gpu.service is ${is:-not enabled}, so the host's driver gets the card at the next boot"; inf "fix:  box setup-host"; }
+    if grep -qsx Y "${BOX_GPU_ROOT:-}/sys/module/vfio_iommu_type1/parameters/allow_unsafe_interrupts"; then
+      no "vfio_iommu_type1.allow_unsafe_interrupts is on: a box with a card could send the host interrupts"
+    fi
+  fi
+fi
+
 # --- the box's DNS comes from the HOST's resolver. See issue #33. -----------
 head_ "Host resolver — a box's DNS is forwarded through this"
 hostns="$(grep -E '^nameserver' /etc/resolv.conf 2>/dev/null | awk '{print $2}' | tr '\n' ' ')"

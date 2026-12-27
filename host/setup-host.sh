@@ -918,6 +918,10 @@ if ! $SUDO systemctl restart box-firewall-early.service box-firewall.service; th
   exit 1
 fi
 
+# The service that keeps a given card at boot comes with 'box gpu give'. Where one
+# is given, this puts it back, and brings it to this version.
+if [ -s "${BOX_GPU_ROOT:-}/etc/box/gpus" ]; then $SUDO bash "$here/host/gpu.sh" install; fi
+
 # incus-user is what serves the restricted tier (box grant). Debian 13 and
 # Ubuntu 24.04 ship it inside the incus package; enabling it here makes the
 # host tier-ready, and costs a host that never grants anyone nothing. Failure

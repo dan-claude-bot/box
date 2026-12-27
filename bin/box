@@ -12,6 +12,7 @@ trap 'exit 130' INT
 remote=""; at_remote=""; mode="auto"; name=""; from=""; template=""; size=""; user=""
 force=0; json=0; want_help=0; cp_stream=""
 cpu=""; memory=""; disk=""; instance_only=0
+restart=0   # box gpu --restart
 autostart=0; require_vm=0   # boot demands as flags (#288)
 inst=""   # the resolved Incus instance, set by the 'box' precondition
 # Labels snapshot_mark actually CREATED this run, space-separated. Every path
@@ -243,7 +244,7 @@ CMDS=(
   "cp^[--user <user>] <src> <dst>^^Copy files between the host and a box (<box>:<path>) — no SSH^fn:cmd_cp^"
   "tmux^^^Removed in 0.11.0 — see 'box help tmux' for the replacement^fn:cmd_tmux^"
   "snapshot^<box> [<label>] | rm <box> <label> [--force]^box^Checkpoint a box (label defaults to manual-<epoch>), or delete one checkpoint^fn:cmd_snapshot^"
-  "restore^<box> <snapshot> [--force]^box,arg2,confirm^Roll a box back to one of its snapshots — irreversible, and it asks first^incus:snapshot restore^restored {} to {1}^roll {} back to snapshot '{1}' and discard everything in the box since it was taken"
+  "restore^<box> <snapshot> [--force]^box,arg2,confirm^Roll a box back to one of its snapshots — irreversible, and it asks first^fn:cmd_restore^^roll {} back to snapshot '{1}' and discard everything in the box since it was taken"
   "export^<box> [<file>] [--instance-only]^box^Export a stopped box to one portable file — it survives 'box rm' and this host^fn:cmd_export^"
   "import^<file> [--name <box>]^^Mint a box from an exported file, re-stamped onto this host's stack^fn:cmd_import^"
   "rename^<box> <new-name>^box,arg2,newname,stopped^Rename a box (it must be stopped first)^incus:rename^renamed {} to {1}"
@@ -253,6 +254,7 @@ CMDS=(
   "wait-ready^<box> [--booted] [--timeout <seconds>]^^Wait until a box takes 'box exec' — or, with --booted, until its system has finished starting^fn:cmd_wait_ready^"
   "rm^<box> [--force]^box,confirm^Delete a box and its snapshots — irreversible, and it asks first^fn:cmd_rm^^delete {} and all its snapshots"
   "expose^<box> <port> [<host-port>] | --list | --remove <port>^box^Forward a box port to the host's loopback — see a dev server^fn:cmd_expose^"
+  "gpu^[give <box> [<card>] | take [<card>]] [--restart]^^Give an NVIDIA card to a VM box, take it back, or list the cards^fn:cmd_gpu^"
   "incus^<box> -- <args...>^box^Escape hatch: run any incus command against a box^fn:cmd_incus^"
   "doctor^[--fix | --pin-dns]^^Is this host fit to mint boxes? Diagnose the daemon, network, DNS, isolation^fn:cmd_doctor^"
   "setup-host^^^One-time host setup: Incus, the boxnet stack, the profile, the firewall^fn:cmd_setup_host^"
@@ -350,6 +352,8 @@ OPTIONS
   --json                Emit Incus JSON instead of a table     (list, info)
   --booted              Until its system has finished starting too  (wait-ready)
   --timeout <seconds>   How long to wait; 300 unless given    (wait-ready)
+  --restart             Stop the boxes a card moves between, and start
+                          them again                                (gpu)
   --instance-only       Export the live state only, no snapshots   (export)
   --force, -f           Destroy without asking (rm, restore); pull the plug on
                           a box that will not stop gracefully (down); overwrite
@@ -808,6 +812,9 @@ GitHub runner registration, a pushed commit. Those are off-box records a
 filesystem rollback cannot reach. And 'pristine' is not
 a backup — it dies with the box on 'box rm'; 'box export' is what survives.
 
+A graphics card stays with the box that has it now, whatever the snapshot says.
+A box with a card, or a snapshot of that time, has to be stopped first.
+
 A box minted with --from has no 'pristine' of its own, because a clone has no
 pristine moment to capture. It may have inherited its source's. Do not restore
 a snapshot that a clone inherited: Incus puts the source's network identity and
@@ -984,6 +991,36 @@ A door belongs to its box: clones and imports of it start without.
   box new --name web --size medium
   box shell web        # inside: run a dev server on 0.0.0.0:3000
   box expose web 3000  # then open http://127.0.0.1:3000 in your browser
+EOF
+;;
+    gpu) cat <<'EOF'
+Give an NVIDIA card of this host to a VM box, take it back, or give it to
+another box. One box has one card, and one card is in one box.
+
+  box gpu                                 # the cards, and who has them
+  box gpu give <box> [<card>] [--restart]
+  box gpu take [<card>] [--restart]       # back to the host
+
+<card> is its address in the list, 08:00.0. It can be left out where only one
+card comes into question. Giving a card that another box has moves it.
+
+A given card stays the box's until 'take': also while the box is down, and over
+a restart of the box or of the host. The host cannot use it in that time.
+
+  --restart   A card changes hands only while its boxes are stopped. This stops
+              the running ones (gently, never by force) and starts them again.
+
+The host has to stop using its NVIDIA driver first: box names who uses it and
+changes nothing. All NVIDIA cards of a host share the driver, so a second card
+that stays with the host loses it for a moment, and must not be in use.
+
+box installs no driver in the box; 'give' prints the line that does. A clone
+starts without the card, 'restore' leaves the card where it is, and a box with
+a card is stopped before 'rm' and gives the card back before 'export'.
+
+A box with a card controls that hardware, and what it leaves in the card's
+memory the next one may read. A card is as trusted as the boxes that had it.
+For an admin, on the host itself: no --remote, no containers.
 EOF
 ;;
     incus) cat <<'EOF'
@@ -1540,6 +1577,7 @@ while [ $# -gt 0 ]; do
     --autostart) autostart=1; shift ;;
     --require-vm) require_vm=1; shift ;;
     --booted) booted=1; shift ;;
+    --restart) restart=1; shift ;;
     --timeout) if [ $# -lt 2 ] || [ -z "$2" ]; then usage_error "--timeout needs a value"; fi; wait_timeout="$2"; shift 2 ;;
     --role) refuse_role ;;
     --size) [ $# -ge 2 ] || usage_error "--size needs a value"; size="$2"; shift 2 ;;
@@ -1597,6 +1635,8 @@ fi
 if [ -n "$booted$wait_timeout" ] && [ "$cmd" != wait-ready ]; then
   usage_error "--booted and --timeout are 'box wait-ready' flags (got one on '$cmd')"
 fi
+
+if [ "$restart" -eq 1 ] && [ "$cmd" != gpu ]; then usage_error "--restart is a 'box gpu' flag (got it on '$cmd')"; fi
 
 # --- preconditions ---------------------------------------------------------
 
@@ -1841,6 +1881,12 @@ run_fleet() {   # $1 = incus subcommand, $2 = the row's ok template,
     # the graceful path (#236 D1).
     opflag=""
     if [ "$op" = "$sub" ]; then opflag="$fflag"; fi
+    if [ "$op" != stop ] && ! gpu_ready "$(iname_of "$n")" 2>"$err"; then
+      failed=$((failed + 1)); rc=1
+      echo "box: $n FAILED to $cmd:" >&2
+      sed 's/^/  /' "$err" >&2
+      continue
+    fi
     # </dev/null per box: without it the first incus call drains the 'while'
     # loop's stdin and the fleet silently stops after one box.
     # word-split intentionally, as in the single-box path below.
@@ -2221,9 +2267,11 @@ wait_agent() {
 # The doors of 'box expose' stay with the box they were opened for (#311): their
 # host port and the fixed address they need are that box's, and Incus does not
 # start a second box with either. Needs the source's MAC gone, or Incus refuses
-# the change.
+# the change. A graphics card stays too: Incus would start both boxes with it.
 leave_devices() {   # $1 = instance
-  local i="$1" devices d drop=()
+  local i="$1" devices hardware d drop=()
+  hardware="$(hardware_of "$i")" || exit 1
+  while read -r d _; do [ -z "$d" ] || drop+=("$d"); done <<<"$hardware"
   devices="$(bounded 60 incus config device list "$i" </dev/null)" || exit 1
   while IFS= read -r d; do
     case "$d" in
@@ -3907,7 +3955,7 @@ cmd_snapshot() {
 # delete. volatile.uuid tells them apart: every instance has one, and it changes
 # only in 'box import', before the first start.
 cmd_rm() {
-  local err first now said="" end=$((SECONDS + 30)) devices pin d
+  local err first now said="" end=$((SECONDS + 30)) devices pin d hardware how=(-f)
   [ "${#args[@]}" -eq 1 ] || usage_error "'box rm' takes one box, got '${args[1]}' too. usage: $(synopsis_of rm)"
   first="$(exact_list "$inst" n,volatile.uuid)" || die "could not read ${args[0]} from Incus, so nothing was removed"
   # An absence counts only for a box that was seen.
@@ -3920,7 +3968,14 @@ cmd_rm() {
   fi
   devices="$(grep '^expose-' <<<"$devices" || true)"
   [ -z "$devices" ] || pin="$(bounded 15 incus config device get "$inst" eth0 ipv4.address </dev/null)" || pin=""
-  while ! err="$(incus delete -f "$inst" </dev/null 2>&1)"; do
+  # A card whose box is cut off may not reset until the host restarts. So such a
+  # box is stopped first, and by its owner; without -f Incus refuses one that runs.
+  hardware="$(hardware_of "$inst" 2>/dev/null)" || hardware=""
+  if [ -n "$hardware" ]; then
+    require_stopped "$inst" "${args[0]}" "it has a card, and 'rm' would pull the plug on it"
+    how=()
+  fi
+  while ! err="$(incus delete ${how[@]+"${how[@]}"} "$inst" </dev/null 2>&1)"; do
     case "$err" in
       *"Instance is protected"*) end=0 ;;
       *) # At once, not after the 30 seconds: the caller may have less patience.
@@ -3949,6 +4004,9 @@ cmd_rm() {
     fi
   done
   echo "box: removed ${args[0]}"
+  if [[ "$hardware" == "gpu gpu gputype=physical pci="* ]] && [ -z "$remote" ] && grep -qs "^${hardware##*pci=} " "$GPU_RECORD"; then
+    d="${hardware##*pci=0000:}"; echo "box: its card $d is with nobody now. Back to the host: box gpu take $d"
+  fi
   # The box is gone, so a rule that stays is said and is no failure of this.
   while IFS= read -r d; do
     [ -n "$d" ] || continue
@@ -3971,6 +4029,24 @@ cmd_status() {
 # refusal ("stop, export, remove every box before you upgrade") was only
 # honest advice once a real export existed. 'incus export' is the primitive:
 # a backup tarball of the instance and (by default) its snapshots.
+# 'box import' takes no file that asks for a piece of its host, whoever wrote it.
+# So a box with a card is refused here, while it can still be helped.
+refuse_card_export() {   # $1 = the box, as typed
+  local box="$1" has snaps s bad=()
+  has="$(hardware_of "$inst")" || exit 1
+  [ -z "$has" ] || die "$box has a card, and 'box import' would refuse the file. Nothing was exported. Take the card back first: $(
+    if [[ "$has" == "gpu gpu "* ]]; then echo "box gpu take"; else echo "box incus $box$at_remote -- config device remove {} ${has%% *}"; fi)"
+  [ "$instance_only" -ne 1 ] || return 0
+  snaps="$(bounded 60 incus snapshot list "$inst" --format csv --columns n </dev/null)" || exit 1
+  while IFS= read -r s; do
+    [ -n "$s" ] || continue
+    case "$s" in '"'*) s="${s#?}"; s="${s%?}"; s="${s//\"\"/\"}" ;; esac   # as CSV writes some labels
+    has="$(hardware_of "$inst/$s")" || exit 1
+    [ -z "$has" ] || bad+=("$s")
+  done <<<"$snaps"
+  [ "${#bad[@]}" -eq 0 ] || die "these snapshots of $box have a card, and 'box import' would refuse the file: ${bad[*]}. Nothing was exported. Leave the snapshots out (--instance-only), or delete these: box snapshot rm $box <label>$at_remote"
+}
+
 cmd_export() {
   local box="${args[0]}" file="${args[1]:-}"
   # Down first, by OUR decision, not incus's necessity: incus can back up a
@@ -3991,6 +4067,7 @@ cmd_export() {
   # dropped the authed checkpoint would defeat its own purpose. --instance-only
   # is the explicit opt-out, passed through to incus verbatim.
   [ "$instance_only" -eq 1 ] && extra+=(--instance-only)
+  refuse_card_export "$box"
   echo "box: exporting $box → $file ..."
   incus export "$inst" "$file" "${extra[@]}"
   echo "box: exported $box → $file"
@@ -4707,6 +4784,8 @@ cmd_uninstall() {
   [ -z "$ver" ] || usage_error "usage: $(synopsis_of uninstall) — a version and --all together is ambiguous"
 
   # -- everything ------------------------------------------------------------
+  # Without box nobody gives it back.
+  [ ! -s "$GPU_RECORD" ] || die "this host still keeps a card for boxes: $(cut -d' ' -f1 "$GPU_RECORD" | paste -sd' '). Take it back first: box gpu take"
   if [ "$purge_host" -eq 1 ]; then
     # Granted users' worlds are not ours to erase silently — name them first;
     # 'box revoke <user> --purge' is the clean path (and asserts its absence).
@@ -4771,6 +4850,325 @@ cmd_uninstall() {
 }
 
 cmd_help() { show_help "${args[0]:-}"; }
+
+# --- box gpu: a graphics card for a box, and back ----------------------------
+#
+# Incus does the passthrough: one device named 'gpu' on the box. It knows neither
+# "one card, one box" nor a card that waits for its box: it gives the card to the
+# host's driver at each stop, and unbinds that driver, live, at the next start.
+# An nvidia driver in use never answers that, and the host hangs. So box takes
+# the card from the host once (host/gpu.sh) and keeps it until 'box gpu take'.
+GPU_ROOT="${BOX_GPU_ROOT:-}"   # the tests' fake host
+GPU_RECORD="$GPU_ROOT/etc/box/gpus"
+gpu_host() { bash "$root/host/gpu.sh" "$@"; }
+
+gpu_as_root() {
+  if [ "$(id -u)" -eq 0 ]; then "$@"
+  elif command -v sudo >/dev/null 2>&1; then sudo "$@"
+  else echo "box: this needs root, and 'sudo' was not found: run it as root" >&2; return 1; fi
+}
+
+# One at a time: two gives, or a give and the start of a box with a card. Held
+# until this box ends. On a directory, which every user can open.
+gpu_locked=""
+gpu_lock() {
+  [ -z "$gpu_locked" ] || return 0
+  [ -d "$GPU_ROOT/etc/box" ] || { echo "box: this host is not set up: run box setup-host" >&2; return 1; }
+  exec 9<"$GPU_ROOT/etc/box"
+  flock -w 10 9 || { echo "box: another box command is busy with a card. Try again when it has finished" >&2; return 1; }
+  gpu_locked=1
+}
+
+# The devices of an instance or a snapshot that give it a piece of this host's
+# hardware, one a line: <name> <type> <key=value>...
+hardware_of() {   # hardware_of <instance>[/<snapshot>]
+  local yaml
+  yaml="$(bounded 60 incus config show "$1" </dev/null)" || return 1
+  awk '
+    function flush() { if (type == "gpu" || type == "pci") print name, type rest; name = type = rest = "" }
+    /^[^ ]/ { flush(); inside = ($0 == "devices:"); next }
+    !inside { next }
+    /^  [^ ]/ { flush(); name = $0; sub(/^  /, "", name); sub(/:$/, "", name); gsub(/^["\047]|["\047]$/, "", name); next }
+    /^    [^ ]/ {
+      k = v = $0; sub(/^ */, "", k); sub(/: .*/, "", k); sub(/^[^:]*: /, "", v); gsub(/^["\047]|["\047]$/, "", v)
+      if (k == "type") type = v; else rest = rest " " k "=" v
+    }
+    END { flush() }' <<<"$yaml"
+}
+
+gpu_line() { grep "^$1|" <<<"$gpu_cards" || true; }   # gpu_line <address>: its line of 'gpu.sh list'
+
+# The lines of 'gpu.sh holders' about one card, any function of it. A gpu device
+# without an address may mean any card, so it counts for each.
+gpu_held() { awk -F'|' -v slot="${1%.*}." 'index($7, slot) == 1 || ($6 == "gpu" && $7 == "")' <<<"$gpu_holders"; }
+
+gpu_load() {
+  gpu_cards="$(gpu_host list)" || die "could not read this host's cards"
+  [ -n "$gpu_cards" ] || die "this host has no NVIDIA card, and box gives no other"
+  gpu_holders="$(gpu_host holders)" || die "the incus daemon is not answering — diagnose it: box doctor"
+  gpu_project="$(client_project)"
+}
+
+gpu_use() {   # gpu_use <address>: sets card, model, driver, kept, dark, why
+  IFS='|' read -r card model driver kept dark why <<<"$(gpu_line "$1")"
+  short="${card#0000:}"
+}
+
+# The card that was named, or the only one it can be.
+gpu_pick() {   # gpu_pick <as typed, or ''> <the addresses it can be>
+  local typed="${1,,}" n all
+  if [ -n "$typed" ]; then
+    [[ ! "$typed" =~ ^[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]] || typed="0000:$typed"
+    if [[ ! "$typed" =~ ^[0-9a-f:.]+$ ]] || [ -z "$(gpu_line "$typed")" ]; then usage_error "no NVIDIA card '$1' in this host (see: box gpu)"; fi
+    gpu_use "$typed"; return
+  fi
+  n="$(grep -c . <<<"$2" || true)"
+  if [ "$n" -ne 1 ]; then
+    all="${2//$'\n'/ }"; all="${all//0000:/}"
+    usage_error "more than one card: $all. Name one, as in: box gpu ${args[0]}${args[1]:+ ${args[1]}} ${all%% *}"
+  fi
+  gpu_use "$2"
+}
+
+# Not box's to undo: another name or form, no box, another project, a snapshot of
+# somebody's idea. The commands that hand it over, and nothing is changed.
+gpu_by_hand() {   # gpu_by_hand <lines of holders> <what to run afterwards, or ''>
+  local p n t st _ own dev
+  while IFS='|' read -r p n t st _ _ _ own dev; do
+    [ -n "$n" ] || continue
+    if [ -n "$own" ] && [ "$p" = "$gpu_project" ]; then continue; fi
+    {
+      echo "box: $n has a card that box did not give it (device '$dev'), so box leaves it alone."
+      echo "box: To hand it over, stop $n and take the device off, by hand:"
+      [ "$st" = Stopped ] || echo "box:   incus --project $p stop $n"
+      echo "box:   incus --project $p config device remove $n $dev"
+      [ -z "$2" ] || echo "box:   $2"
+    } >&2
+    die "nothing was changed"
+  done <<<"$1"
+}
+
+# At most one box, and one of ours: sets with (its name) and state.
+gpu_holder() {   # gpu_holder <what to run after a device by hand is off>
+  local rows names
+  rows="$(gpu_held "$card")"
+  gpu_by_hand "$rows" "$1"
+  names="$(cut -d'|' -f2 <<<"$rows" | paste -sd' ')"
+  case "$names" in
+    *' '*) die "more than one box has $short: $names. Stop them, and take it off all but one: box incus <box> -- config device remove {} gpu" ;;
+  esac
+  with="$names"; state="$(cut -d'|' -f4 <<<"$rows")"
+}
+
+# What this run stopped, for the one message that says so when it fails.
+gpu_stopped=()
+gpu_die() {
+  [ "${#gpu_stopped[@]}" -eq 0 ] || echo "box: stopped and not started again: ${gpu_stopped[*]}" >&2
+  die "$*"
+}
+# Never by force: a card whose box is cut off may not reset, and then it is gone
+# until the host restarts.
+gpu_stop() {
+  local b
+  for b; do
+    echo "box: stopping $b"
+    bounded 330 incus stop "local:$b" --timeout 300 </dev/null \
+      || gpu_die "$b did not stop, so $short stays where it is. Shut it down from inside, then run this again"
+    gpu_stopped+=("$b")
+  done
+}
+gpu_start() {
+  local b failed=""
+  for b in "${gpu_stopped[@]}"; do
+    echo "box: starting $b"
+    bounded 600 incus start "local:$b" </dev/null || failed="$failed $b"
+  done
+  [ -z "$failed" ] || die "not started, for the reason above:$failed. $short is where it was asked to be (see: box gpu)"
+}
+
+gpu_list() {
+  local a rows n note who
+  gpu_load
+  printf '%-9s %-27s %-12s %s\n' CARD MODEL WITH NOTE
+  while IFS='|' read -r a _; do
+    gpu_use "$a"; rows="$(gpu_held "$a")"; n="$(grep -c . <<<"$rows" || true)"
+    who="$(cut -d'|' -f2 <<<"$rows" | paste -sd,)"
+    note="$why"
+    if [ "$n" -gt 1 ]; then note="more than one has it"
+    elif [ "$n" -eq 1 ]; then
+      local p st own dev
+      IFS='|' read -r p _ _ st _ _ _ own dev <<<"$rows"
+      if [ -z "$own" ] || [ "$p" != "$gpu_project" ]; then
+        note="given by hand (device '$dev', project $p); $who is ${st,,}, the card's driver is ${driver:-none}"
+      elif [ -n "$why" ]; then note="${st,,}; $why"
+      elif [ "$kept$driver" = 1vfio-pci ]; then note="${st,,}"
+      else note="${st,,}, but the card is not kept for it: box gpu give $who $short$([ "$st" = Stopped ] || echo " --restart")"; fi
+    elif [ "$driver" = vfio-pci ]; then who=nobody; note="${why:-back to the host: box gpu take $short}"
+    elif [ -n "$kept" ]; then who=nobody; note="${why:-was given, but the driver ${driver:-of none} has it}: box gpu take $short"
+    else who=host; note="${why:+cannot be given: $why}"; note="${note:-can be given}"; fi
+    printf '%-9s %-27s %-12s %s\n' "$short" "$model" "$who" "$note"
+  done <<<"$gpu_cards"
+}
+
+gpu_give() {
+  local box="${args[1]}" mine other stop=() again want free
+  [[ "$box" =~ ^[A-Za-z0-9-]+$ ]] || usage_error "'$box' is not the name of a box"
+  inst="$(resolve_box "$box")"
+  [ "$(inst_type_of "$inst")" = virtual-machine ] \
+    || die "$box is a container: a card there would mean the host's own driver inside the box. Give it to a VM box"
+  gpu_lock || exit 1
+  gpu_load
+  again="box gpu give $box"
+  mine="$(awk -F'|' -v p="$gpu_project" -v b="$box" '$1 == p && $2 == b && $6 == "gpu"' <<<"$gpu_holders")"
+  gpu_by_hand "$mine" "$again${args[2]:+ ${args[2]}}"
+  # Without a name it is the one that the box has already, or the host's only one.
+  gpu_pick "${args[2]:-$(cut -d'|' -f7 <<<"$mine")}" "$(cut -d'|' -f1 <<<"$gpu_cards")"
+  again="$again $short"
+  other="$(cut -d'|' -f7 <<<"$mine")"
+  [ -z "$other" ] || [ "$other" = "$card" ] || die "$box has the card ${other#0000:} already, and a box takes one. First: box gpu take ${other#0000:}"
+  gpu_holder "$again"
+  [ -z "$why" ] || die "$short cannot be given: $why"
+  if [ "$with" = "$box" ] && [ "$kept$driver" = 1vfio-pci ]; then
+    echo "box: $box has the card $short already"; return 0
+  fi
+
+  if [ "$(exact_state "$inst")" != STOPPED ]; then stop+=("$box"); fi
+  if [ -n "$with" ] && [ "$with" != "$box" ] && [ "$state" != Stopped ]; then stop+=("$with"); fi
+  if [ "${#stop[@]}" -gt 0 ] && [ "$restart" -ne 1 ]; then
+    echo "box: a card changes hands only while its boxes are stopped, and running now: ${stop[*]}" >&2
+    die "nothing was changed. To stop, change and start again: $again --restart"
+  fi
+  [ -z "$dark" ] || echo "box: note: the host's own screen is on $short. It stays dark until 'box gpu take', so have another way in (SSH)" >&2
+  if [ "${#stop[@]}" -eq 0 ] || [ "${stop[0]}" != "$box" ]; then
+    want="$(size_bytes "$(bounded 15 incus config get --expanded "$inst" limits.memory </dev/null 2>/dev/null || true)")" || want=0
+    free="$(awk '$1 == "MemAvailable:" { print $2 * 1024 }' "$GPU_ROOT/proc/meminfo" 2>/dev/null)" || free=""
+    [ "$want" -le "${free:-$want}" ] || echo "box: note: a box with a card takes all its memory at the start, and $box has more ($((want / 1024**3)) GiB) than this host has free ($((free / 1024**3)) GiB)" >&2
+  fi
+  gpu_as_root true || die "nothing was changed"
+
+  # Who has it is known by now, and this is the last thing that can say no
+  # without a trace: a host that uses the card. No box runs with it then.
+  if [ "$driver" != vfio-pci ]; then
+    echo "box: the host lets go of $short ($model)"
+    gpu_as_root bash "$root/host/gpu.sh" claim "$card" || die "$short stays where it is"
+  fi
+  gpu_stop ${stop[@]+"${stop[@]}"}
+  # After the stop: Incus gives a card that box did not keep to the host there.
+  if [ "$driver" = vfio-pci ]; then
+    gpu_as_root bash "$root/host/gpu.sh" claim "$card" || gpu_die "$short could not be kept for $box, for the reason above"
+  fi
+  # Off before on: what ends in between leaves the card with nobody, never with
+  # two, and the same command goes on from there.
+  if [ -n "$with" ] && [ "$with" != "$box" ]; then
+    bounded 60 incus config device remove "local:$with" gpu </dev/null >/dev/null || gpu_die "$with keeps $short: Incus did not take it off"
+  fi
+  if [ "$with" != "$box" ]; then
+    bounded 60 incus config device add "$inst" gpu gpu gputype=physical "pci=$card" </dev/null >/dev/null \
+      || gpu_die "nobody has $short now: Incus did not give it to $box. Run this again: $again"
+  fi
+  echo "box: $box has the card $short. It keeps it until: box gpu take"
+  echo "box: a box with a card controls that hardware. Its driver, inside the box, on Debian:"
+  echo "box:   apt install linux-headers-amd64 nvidia-driver     (from 'non-free'; then restart the box)"
+  gpu_start
+}
+
+gpu_take() {
+  local again out
+  gpu_lock || exit 1
+  gpu_load
+  out="$(while IFS='|' read -r a _ d k _; do
+           if [ -n "$k$(gpu_held "$a")" ] || [ "$d" = vfio-pci ]; then echo "$a"; fi
+         done <<<"$gpu_cards")"
+  if [ -z "$out" ] && [ -z "${args[1]:-}" ]; then echo "box: the host has all its cards already"; return 0; fi
+  gpu_pick "${args[1]:-}" "$out"
+  again="box gpu take $short"
+  gpu_holder "$again"
+  if [ -z "$with$kept" ] && [ "$driver" != vfio-pci ]; then echo "box: the host has $short already"; return 0; fi
+  if [ -n "$with" ] && [ "$state" != Stopped ]; then
+    [ "$restart" -eq 1 ] || die "$with has $short and is running; nothing was changed. To stop $with, take the card and start $with without it: $again --restart"
+    gpu_as_root true || die "nothing was changed"
+    gpu_stop "$with"
+  fi
+  if [ -n "$with" ]; then
+    bounded 60 incus config device remove "local:$with" gpu </dev/null >/dev/null || gpu_die "$with keeps $short: Incus did not take it off"
+  fi
+  gpu_as_root bash "$root/host/gpu.sh" release "$card" || gpu_die "no box has $short now, and the host has not got it back, for the reason above"
+  gpu_cards="$(gpu_host list)" || gpu_cards=""
+  if [ -z "$(gpu_line "$card")" ]; then echo "box: $short is not in this host any more, and is no longer kept for boxes"
+  else
+    gpu_use "$card"
+    case "$why" in "it does not answer"*) gpu_die "the host has $short again, but $why" ;; esac
+    if [ -n "$driver" ]; then echo "box: the host has $short again, with the driver $driver"
+    else echo "box: the host has $short again. It has no driver for it"; fi
+  fi
+  gpu_start
+}
+
+cmd_gpu() {
+  local n="${#args[@]}"
+  # One dispatch for three words: each says its own usage.
+  case "${args[0]:-}:$n" in
+    :0|give:[23]|take:[12]) ;;
+    *) usage_error "usage: $(synopsis_of gpu)" ;;
+  esac
+  [ "$force" -eq 0 ] || usage_error "box gpu takes no --force: it never pulls the plug on a box with a card. --restart stops a box and starts it again"
+  [ -z "$remote" ] || die "a card is given on its own host: run this there, without --remote"
+  case "$(box_tier)" in
+    admin) ;;
+    restricted) die "a card is the whole host's, so giving it is an admin's: ask one to run box gpu" ;;
+    *) die "box gpu needs Incus's admin group: sudo usermod -aG incus-admin $(id -un), then log in again" ;;
+  esac
+  remote="local:"   # this host, also where the client has another one saved
+  case "${args[0]:-}" in "") gpu_list ;; *) "gpu_${args[0]}" ;; esac
+}
+
+# Before 'incus start': a card that is not on vfio-pci by then is taken from the
+# host's driver by Incus itself, live, which can hang the host. So too for a
+# restart. Incus's own start, and its autostart, do not come by here.
+gpu_ready() {   # gpu_ready <instance>: false, with the reason, when it must not start
+  local b="${1##*:}" has others
+  [ -z "$remote" ] && [ "$(box_tier)" = admin ] || return 0
+  gpu_cards="$(gpu_host list)" || return 0
+  [ -n "$gpu_cards" ] || return 0
+  has="$(hardware_of "$1" 2>/dev/null)" || return 0
+  [[ "$has" == "gpu gpu gputype=physical pci="* ]] || return 0   # what is given by hand stays Incus's
+  card="${has##*pci=}"
+  [ -n "$(gpu_line "$card")" ] || return 0   # no card of this host: Incus says so itself
+  gpu_lock || return 1
+  gpu_cards="$(gpu_host list)" || return 1
+  gpu_use "$card"
+  if [ "$kept$driver" != 1vfio-pci ]; then
+    echo "box: $b has the card $short, but it is not kept for it (its driver is ${driver:-none}), and Incus could hang the host by taking it now. ${why:+Also: $why. }Put it right: box gpu give $b $short$([ "$(exact_state "$1")" = STOPPED ] || echo " --restart")" >&2
+    return 1
+  fi
+  gpu_holders="$(gpu_host holders)" || { echo "box: cannot see whether another box runs with the card $short of $b" >&2; return 1; }
+  others="$(gpu_held "$card" | awk -F'|' -v b="$b" '$2 != b && $4 != "Stopped" { print $2 }' | paste -sd' ')"
+  [ -z "$others" ] || { echo "box: $b has the card $short, and so has $others, which is running. Not started: one of them would lose it, or the host hang" >&2; return 1; }
+}
+
+# The card stays with whom it is: a snapshot has the devices of its day, and
+# Incus puts those back. It also cuts off a running box for it.
+cmd_restore() {
+  local box="${args[0]}" label="${args[1]}" now old name type rest
+  now="$(hardware_of "$inst")" || exit 1
+  old="$(hardware_of "$inst/$label")" || exit 1
+  [ -z "$now$old" ] || require_stopped "$inst" "$box" "it or the snapshot has a card, and a restore pulls the plug on a running box"
+  incus snapshot restore "$inst" "${args[@]:1}"
+  echo "box: restored $box to $label"
+  if [ "$now" != "$old" ]; then
+    while read -r name type rest; do
+      [ -z "$name" ] || bounded 60 incus config device remove "$inst" "$name" </dev/null >/dev/null \
+        || die "restored, but the snapshot brought the card device '$name' along, and it could not be taken off. Do that before $box starts: box incus $box$at_remote -- config device remove {} $name"
+    done <<<"$old"
+    while read -r name type rest; do
+      # shellcheck disable=SC2086  # one word for each key=value
+      [ -z "$name" ] || bounded 60 incus config device add "$inst" "$name" "$type" $rest </dev/null >/dev/null \
+        || die "restored, but $box did not get its card back (device '$name': $type $rest)"
+    done <<<"$now"
+    if [ -n "$now" ]; then echo "box: $box keeps the card it had before"
+    else echo "box: $box had a card when this snapshot was taken, and does not get it back by this: box gpu"; fi
+  fi
+}
 
 # The escape hatch. The box is resolved and tag-checked; everything else is
 # yours. {} is the instance name; without it, the instance goes last.
@@ -5081,6 +5479,7 @@ case "$action" in
       run_fleet "$sub" "$ok" "$force_flag" || exit $?
       exit 0
     fi
+    case "$sub" in start|restart) gpu_ready "$inst" || exit 1 ;; esac
     # word-split intentionally: a subcommand may carry a flag ("delete -f"),
     # and $force_flag is one word or the empty string (#236 D1)
     # shellcheck disable=SC2086

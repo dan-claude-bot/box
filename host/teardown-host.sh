@@ -70,6 +70,16 @@ has_incus=""; ! command -v incus >/dev/null || has_incus=1
 . "$(dirname "$0")/incus.sh"
 no_answer="Incus does not answer, or not to you (see: incus project list)"
 
+# A card given to a box is the operator's to take back, at a moment of their
+# choosing: it loads the host's driver. Left here, no box would be there to do it.
+gpus="${BOX_GPU_ROOT:-}/etc/box/gpus"
+if [ -s "$gpus" ]; then
+  back="box gpu take"; [ -n "$has_incus" ] || back="sudo bash $(dirname "$0")/gpu.sh release"
+  echo "teardown-host: this host still keeps a card for boxes. Take it back first; nothing was removed:" >&2
+  awk -v back="$back" '{ print "  " back " " $1 }' "$gpus" >&2
+  exit 1
+fi
+
 if [ -n "$has_incus" ]; then
   projects="$(incus project list -f csv -c n 2>/dev/null)" || projects=""
   grep -qE '^default( |$)' <<<"$projects" || fail "$no_answer. Nothing was removed."

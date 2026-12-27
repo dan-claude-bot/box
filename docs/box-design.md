@@ -229,6 +229,38 @@ The rule that keeps this honest: **isolation claims are tested, never reasoned
 about.** The box→box hole existed because a plausible code reading said it could
 not. See `drill/RUNS.md`.
 
+## A graphics card belongs to one side at a time
+
+Incus passes a card through to a VM, and that is what `box gpu` uses: one device,
+`gpu`, in one fixed form. What Incus does not have is an owner for the card between
+two starts. At each start of the box it unbinds the host's driver, whether that is
+in use or not, and at each stop it gives the card back. NVIDIA's driver waits in
+the kernel for its last user, without end, and what asked it to go hangs along.
+
+So box moves a card once, and keeps it:
+
+- **Three states**: the host's, kept for boxes (`vfio-pci` has it, `/etc/box/gpus`
+  names it), and kept with a device on one box. Which box is read from Incus each
+  time; there is no second record of it that could be wrong.
+- **The host lets go through `rmmod`**, which refuses a driver in use at once. box
+  never unbinds a host driver. `driver_override=vfio-pci` is set before, so that a
+  driver that is loaded again in between cannot take the card. Failure puts
+  everything back.
+- **Off before on.** The device leaves the old box before it reaches the new one,
+  and both are stopped. What ends in between leaves the card with nobody, and the
+  same command goes on from there.
+- **Never by force.** A box with a card is stopped by its own shutdown or not at
+  all: a card cut off in its work may not reset until the host restarts.
+- **`box-gpu.service`** claims the kept cards at boot, before the host's drivers
+  are loaded and before Incus. If it fails, nothing else on the host waits for it:
+  one bad card should not keep every box down. `box start` then refuses the box
+  that has the card. `incus start` and Incus's own start at boot do not ask box.
+- **`box import` still takes no file with a card.** An address is a fact about the
+  old host. `box export` refuses, rather than import making an exception.
+
+Only VMs: a container with a card has the host's own driver in it, which is a door
+through the isolation. Only the admin tier, as the card is the whole host's.
+
 ## Multi-user hosts: access tiers
 
 The daemon socket is binary — `incus-admin` holds everything on the machine —

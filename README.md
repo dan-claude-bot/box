@@ -735,6 +735,74 @@ isolation stack: only this door can reach it). A box with a hole says so:
 `box info` lists open exposures. Everything else on the box stays dropped —
 the door is per-port, punched and removable at runtime.
 
+## Give a box a graphics card: `box gpu`
+
+For an NVIDIA card in the host and a VM box (`--vm`), by an admin of the host:
+
+```sh
+box gpu                          # the cards, and who has them
+box gpu give work                # the host's card for work
+box gpu give lab --restart       # now for lab: stops both boxes, starts them again
+box gpu take --restart           # back to the host
+```
+
+A host with more than one card takes its address, as listed: `box gpu give work
+08:00.0`. One box has one card, and one card is in one box.
+
+**The card stays the box's until `take`**, while the box is down and over a
+restart of the box or the host. In that time the host cannot use it. Its record is
+`/etc/box/gpus`, and `box-gpu.service` keeps the card from the host's driver at
+each boot, before that loads. Plain Incus gives the card to the host's driver at
+each stop of the box and takes it away, in use or not, at the next start. A driver
+in use does not let go, and then the host hangs. So `box start` refuses a box whose
+card is not kept, and `box gpu give` puts that right. **`incus start` and Incus's
+own start at boot do not ask box**: should `box-gpu.service` have failed, look at
+`box doctor` before you start a box with a card that way.
+
+**The host has to stop using its driver first.** All NVIDIA cards of a host share
+it, so this holds for the others too: they lose the driver for a moment. `give`
+names the programs that use it and changes nothing. A desktop on an NVIDIA card is
+such a program. If the host's text console is on the card, `give` says which
+setting frees it. If the card is the host's only screen, that stays dark until
+`take`: have SSH.
+
+**What the host needs:** VT-d or AMD-Vi/IOMMU on in the BIOS, and a slot whose
+IOMMU group holds nothing but the card; `give` says if not. **What the box needs:**
+the driver. box prints the line and installs nothing. On Debian, with `non-free` in
+its sources, then a restart of the box:
+
+```sh
+apt install linux-headers-amd64 nvidia-driver
+```
+
+A box with a card takes all its memory at the start.
+
+**What the other commands do with it:**
+
+| Command | With a card |
+|---|---|
+| `box new --from` | the clone starts without it |
+| `box restore` | the card stays where it is, whatever the snapshot says; stop the box first |
+| `box rm` | stop the box first, also with `--force`; then the card is with nobody until `give` or `take` |
+| `box down --force` | does what you say, but a card cut off like that may not work until the host restarts |
+| `box export` | refused, for snapshots of that time too, as an import takes no such file |
+| `box teardown-host`, `box uninstall` | refused until `box gpu take` |
+
+**A card you gave a box by hand** (`incus config device add ...`) is listed as that,
+and box leaves it alone. To hand it over, stop the box, take the device off, and
+give it with box; `box gpu give` prints these lines for your box and device:
+
+```sh
+incus --project default stop work
+incus --project default config device remove work mygpu
+box gpu give work 08:00.0
+```
+
+**What it costs in isolation.** The box controls that hardware. The IOMMU keeps it
+out of the host's memory, but what a box leaves in the card's memory or firmware,
+the next one that has the card may find. A card is as trusted as the boxes that had
+it.
+
 ## Commands
 
 ```
@@ -765,6 +833,8 @@ box restart <box>|all        # restart — one incus call, not down-then-start
 box rm <box> [--force]       # delete the box + its snapshots (asks first)
 box expose <box> <port> [<host-port>] | --list | --remove <port>
                              # forward a box port to host loopback — see a dev server
+box gpu [give <box> [<card>] | take [<card>]] [--restart]
+                             # an NVIDIA card for a VM box, and back; alone: the list
 box incus <box> -- <args...> # escape hatch: any incus command, box resolved
 box wait-ready <box>         # wait until 'box exec' works; --booted: until it has started
 box checkup <box>            # is this guest fit for work? read-only fitness report
@@ -1134,6 +1204,10 @@ under `/var/lib/incus/users/`), then `box teardown-host` (add `--purge-incus`
 to drop Incus itself, `--yes`/`BOX_YES=1` for automation), then
 `box uninstall`. CI drills exactly this sequence and asserts zero residue —
 no networks, profiles, nft tables, systemd units, files or symlinks.
+
+Neither `box uninstall` nor `box teardown-host` gives a card back to the host by
+itself: that loads the host's driver, at a moment you choose. While one is kept for
+boxes they stop before they remove anything and name the `box gpu take`.
 
 ## Non-goals
 
