@@ -3227,6 +3227,8 @@ cmd_new() {
   # A legacy clone still carries its tenant's name; since #291 a bare 'box
   # shell' is root, so the hint names the user to enter as.
   local lu; lu="$(bounded 60 incus config get "$instance" user.box.user 2>/dev/null || true)"
+  # It may come from a stranger's file, and is printed in a command to copy.
+  [[ "$lu" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || lu=""
   if [ -z "$lu" ] && { [ "$eff" = claude-box ] || [ "$eff" = claude ]; }; then lu=claude; fi
   if [ "$eff" = claude-box ] || [ "$eff" = claude ]; then
     echo "box: ready — 'box shell --user $lu $name$at_remote'. Log into Claude inside: run 'claude' then /login."
@@ -3454,9 +3456,10 @@ cmd_info() {
   local first="" sname taken
   while IFS=, read -r sname taken _; do
     [ -n "$sname" ] || continue
-    [ -n "$first" ] || first="$sname"
+    # A name out of a stranger's file goes into a command only when it is plain.
+    [ -n "$first" ] || ! [[ "$sname" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || first="$sname"
     printf '  %-14s%s\n' "$sname" "$taken"
-  done < <(incus snapshot list "$inst" --format csv 2>/dev/null)
+  done < <(incus snapshot list "$inst" --format csv 2>/dev/null | strip_ansi)
   echo
   echo "Clone one:  box new --name <new> --from $box/${first:-<snapshot>}$at_remote"
 }

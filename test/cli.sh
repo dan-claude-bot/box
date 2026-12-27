@@ -4872,6 +4872,11 @@ check "clone: gets its machine-id template before its first start (#311)" 0 "" \
 IDCLONE="$MWORK/id-clone.log"
 idclone() { FAKE_IDSTATE="$MWORK/id" mintbox "$IDCLONE" new --name w2 --from work/authed; }
 idclone_old() { FAKE_OLD_ID=1 idclone; }
+# The stamp of an older box, out of a stranger's file.
+clone_user() { printf 'user.box.template %s\nuser.box.user %b\n' "$1" "$2" > "$MWORK/user.cfg"; FAKE_CFG="$MWORK/user.cfg" idclone; }
+check "clone: a plain user name is in the command to copy" 0 "'box shell --user dev w2'" clone_user staging dev
+check "clone: ...one with shell text is not" 0 "'box shell w2'" clone_user staging 'x;reboot'
+check "clone: ...nor one with escape codes" 0 "'box shell --user claude w2'" clone_user claude 'x\033[2J'
 check "clone: a guest that has its new machine-id is handed over (#311)" 0 "taken at its first boot" idclone
 check "clone: ...without a restart (#311)" 1 "" grep '^incus restart' "$IDCLONE"
 check "clone: a guest that kept its source's is reset (#311)" 0 "giving the instance its own identity" idclone_old
@@ -6108,6 +6113,11 @@ check "info: a clone says so, and names the box it came from (#103)" \
 # on 'asked' precisely so absence renders as silence rather than as a guess;
 # TYPE above still reports VM off the instance type, so nothing is lost.
 info_has_mode() { infobox "$1" | grep -q '^MODE'; }
+info_snaps() { FAKE_SNAPS="$1" bash -c "$(declare -f infobox | sed 's/MACHINE,0/MACHINE,2/'); MSHIM='$MSHIM' BOX='$BOX'; infobox '$STAMPED'"; }
+check "info: a snapshot's name goes into the command to copy" 0 "--from work/authed" info_snaps $'authed,2026/01/01,,NO\nb,2026/01/01,,NO\n'
+check "info: ...but none with shell text, out of a stranger's file" 0 "--from work/b" info_snaps $'a;reboot,2026/01/01,,NO\nb,2026/01/01,,NO\n'
+info_esc() { info_snaps $'a\033]0;x\007,2026/01/01,,NO\n' | od -An -c | grep -c '033\|007'; }
+check "info: ...and escape codes are not printed" 1 "0" info_esc
 check "info: a clone prints no MODE line — nobody asked IT anything (#103)" 1 "" \
   info_has_mode "$CLONECFG"
 check "info: ...while TYPE still reports what it actually is (#103)" \
