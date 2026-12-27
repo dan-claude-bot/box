@@ -9,6 +9,10 @@ Conflicts=shutdown.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/box-gpu boot
+# A driver that hangs does not hold up the boot. What is cut off here is put back,
+# or keeps the card without a driver; 'box start' refuses its box in both cases.
+TimeoutStartSec=60
+TimeoutStopSec=15
 
 [Install]
 WantedBy=sysinit.target

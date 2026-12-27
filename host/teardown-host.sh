@@ -160,6 +160,7 @@ $SUDO systemctl disable --now box-firewall.service 2>/dev/null || true
 $SUDO systemctl disable --now claudebox-firewall.service 2>/dev/null || true
 $SUDO rm -f /etc/systemd/system/box-firewall.service /usr/local/sbin/box-firewall \
            /etc/systemd/system/box-firewall-early.service /run/box-firewall.lock \
+           "${BOX_GPU_ROOT:-}/etc/box/gpu.lock" \
            /etc/systemd/system/nftables.service.d/box.conf \
            /etc/systemd/system/claudebox-firewall.service /usr/local/sbin/claudebox-firewall
 $SUDO rmdir /etc/systemd/system/nftables.service.d 2>/dev/null || true   # not when it holds others' files

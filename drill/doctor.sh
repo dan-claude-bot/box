@@ -915,15 +915,17 @@ fi
 gpu_sh="$(dirname "$0")/../host/gpu.sh"
 gpu_cards="$(bash "$gpu_sh" list 2>/dev/null)"
 gpu_held=""; [ -z "$gpu_cards" ] || gpu_held="$(bash "$gpu_sh" holders 2>/dev/null)" || no "Incus does not say which boxes have a card"
-if grep -qE '^[^|]*\|[^|]*\|[^|]*\|1\|' <<<"$gpu_cards" || grep -q '|gpu|' <<<"$gpu_held"; then
+if grep -qE '^[^|]*\|[^|]*\|[^|]*\|1\|' <<<"$gpu_cards" || grep -q '|half|' <<<"$gpu_cards" || grep -q '|gpu|' <<<"$gpu_held"; then
   head_ "Graphics cards"
-  while IFS='|' read -r g_card _ g_driver g_kept _ g_why; do
+  while IFS='|' read -r g_card _ g_driver g_kept _ _ g_why; do
     g_with="$(awk -F'|' -v slot="${g_card%.*}." 'index($7, slot) == 1 { print $2 }' <<<"$gpu_held" | paste -sd' ')"
     case "$g_with" in *' '*)
       no "$g_card is in more than one box: $g_with. Started together, one loses it or the host hangs"
-      inf "fix:  stop them, then for all but one:  box incus <box> -- config device remove {} gpu" ;;
+      inf "fix:  box gpu give <box> ${g_card#0000:}   (it takes the card off the others)" ;;
     esac
-    if [ -z "$g_kept" ]; then
+    if [ "$g_kept" = half ] && [ -z "$g_with" ]; then
+      no "$g_card was left between the host and a box"; inf "fix:  box gpu take ${g_card#0000:}"
+    elif [ "$g_kept" != 1 ]; then
       [ -z "$g_with" ] || inf "$g_card is in $g_with by hand: Incus gives it to the host at each stop (box gpu)"
     elif [ -n "$g_why" ]; then no "$g_card was given to boxes, but $g_why"
     elif [ "$g_driver" != vfio-pci ]; then

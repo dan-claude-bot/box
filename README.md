@@ -761,10 +761,27 @@ own start at boot do not ask box**: should `box-gpu.service` have failed, look a
 
 **The host has to stop using its driver first.** All NVIDIA cards of a host share
 it, so this holds for the others too: they lose the driver for a moment. `give`
-names the programs that use it and changes nothing. A desktop on an NVIDIA card is
-such a program. If the host's text console is on the card, `give` says which
-setting frees it. If the card is the host's only screen, that stays dark until
-`take`: have SSH.
+names the programs that use it and changes nothing. The card's sound output counts
+too, at `give` and at each start of the box: Incus takes it from the host's driver
+there, which waits for its last user without end. A sound server of a desktop is
+such a user. Between `box restart` and the start behind it, and at a restart from
+inside the box, nothing looks: do not run one on that host while a box has the card.
+
+**The card is the host's only one.** Then `give` ends the host's screen, and it
+stays dark until `take`, also after a restart of the host. The text console is let go
+and brought back by box itself. A desktop is ended by you, with all its programs, so
+work over SSH from another machine:
+
+```sh
+sudo systemctl stop display-manager
+box gpu give work
+# ... and to have the desktop back:
+box gpu take --restart
+sudo systemctl start display-manager
+```
+
+Without SSH the keyboard still works, in the dark: Ctrl+Alt+F2, your name, your
+password, `box gpu take --restart`, your password again for `sudo`.
 
 **What the host needs:** VT-d or AMD-Vi/IOMMU on in the BIOS, and a slot whose
 IOMMU group holds nothing but the card; `give` says if not. **What the box needs:**
@@ -782,11 +799,14 @@ A box with a card takes all its memory at the start.
 | Command | With a card |
 |---|---|
 | `box new --from` | the clone starts without it |
-| `box restore` | the card stays where it is, whatever the snapshot says; stop the box first |
+| `box restore` | stop the box first; refused where the snapshot has not the same card as the box now: take it off, restore, give it again |
 | `box rm` | stop the box first, also with `--force`; then the card is with nobody until `give` or `take` |
 | `box down --force` | does what you say, but a card cut off like that may not work until the host restarts |
 | `box export` | refused, for snapshots of that time too, as an import takes no such file |
 | `box teardown-host`, `box uninstall` | refused until `box gpu take` |
+
+**After an interruption** (a power cut, ^C) no two boxes have the card. `box gpu`
+says where it is, and `give` or `take` goes on from there.
 
 **A card you gave a box by hand** (`incus config device add ...`) is listed as that,
 and box leaves it alone. To hand it over, stop the box, take the device off, and

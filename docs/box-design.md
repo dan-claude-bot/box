@@ -245,10 +245,15 @@ So box moves a card once, and keeps it:
 - **The host lets go through `rmmod`**, which refuses a driver in use at once. box
   never unbinds a host driver. `driver_override=vfio-pci` is set before, so that a
   driver that is loaded again in between cannot take the card. Failure puts
-  everything back.
+  everything back. Everything that can refuse is asked before a box is stopped.
+- **The text console** is let go before the `rmmod` and taken again after a `take`
+  or a failure. In the kernel's source it holds nothing that `rmmod` minds; NVIDIA
+  says it pins the driver. The write is harmless where it is not needed.
 - **Off before on.** The device leaves the old box before it reaches the new one,
   and both are stopped. What ends in between leaves the card with nobody, and the
-  same command goes on from there.
+  same command goes on from there. `box restore` and `box new --from` bring devices
+  along, so they do not run beside a `give`, and a restore that would change who has
+  the card is refused.
 - **Never by force.** A box with a card is stopped by its own shutdown or not at
   all: a card cut off in its work may not reset until the host restarts.
 - **`box-gpu.service`** claims the kept cards at boot, before the host's drivers
