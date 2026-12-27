@@ -3466,6 +3466,7 @@ cmd_wait_ready() {
       fi
       [ "$said" = "$box,1" ] || die "no such box: $box (see 'box list$at_remote')"
       known=1 why=""
+      continue   # that took its time: read the clock again
     fi
     # 15 seconds at most: one call that hangs must not use up the whole wait.
     if bounded $((left < 15 ? left : 15)) incus exec "$inst" -- true </dev/null >/dev/null 2>&1; then
@@ -3505,7 +3506,11 @@ cmd_wait_ready() {
 }
 
 # exact_list, and when it fails the last line of what Incus said about it.
-last_line_of_list() { exact_list "$1" "$2" 2>&1 | tail -n1 | tr -d '[:cntrl:]'; }
+last_line_of_list() {
+  # The list goes past the inner $(), which takes stderr: a warning is no answer.
+  local e
+  { e="$(exact_list "$1" "$2" 2>&1 >&3)" || { printf '%s\n' "$e"; false; }; } 3>&1 | tail -n1 | tr -d '[:cntrl:]'
+}
 
 # Guest fitness is a different question from host fitness (#258). The probe is
 # shipped as a standalone, testable reader and streamed over stdin: nothing is

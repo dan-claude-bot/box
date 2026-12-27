@@ -3837,6 +3837,8 @@ case "$*" in
   "list ^work$ --format csv --columns n,user.box")
     if [ -n "${FAKE_INCUS_HANGS:-}" ]; then exec sleep 30; fi
     [ "$(grep -c 'n,user.box$' "$WRLOG")" -gt "${FAKE_REFUSED:-0}" ] || exit 1
+    [ -z "${FAKE_WARNS:-}" ] || { trap 'echo "Warning: old client" >&2' EXIT; }
+    /bin/sleep "${FAKE_LIST_SLOW:-0}"
     [ -n "${FAKE_ABSENT:-}" ] || echo "work,${FAKE_TAG-1}" ;;
   "list "*) case "${FAKE_STATE:-RUNNING}" in
       GONE) ;; DEAD) printf 'a warning\nError: no \033[1mdaemon\n' >&2; exit 1 ;; HANG) echo $$ >> "$WRLOG.pids"; exec sleep 30 ;;
@@ -3876,6 +3878,9 @@ check "wait-ready: a box still stopped when a short time runs out is 3, and the 
   env PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" FAKE_AGENT_AFTER=99999 FAKE_STATE=STOPPED "$BOX" wait-ready work --timeout 3
 wr_slow() { wready FAKE_AGENT_AFTER=99 -- --timeout 1 | grep -c 'stopped or failed'; }
 check "wait-ready: ...and does not say it of a slow one (#310)" 1 "0" wr_slow
+wr_late() { local t=$SECONDS; wready FAKE_LIST_SLOW=2 FAKE_AGENT_HANGS=9 -- --timeout 4 || true; [ $((SECONDS - t)) -le 5 ]; }
+check "wait-ready: a first list that takes long counts against --timeout (#310)" 0 "within 4 seconds" wr_late
+check "wait-ready: a warning beside the list is not its answer (#310)" 0 "ready: work" wready FAKE_WARNS=1 --
 check "wait-ready: a moment of STOPPED is no verdict (#310)" 0 "ready: work" wready FAKE_AGENT_AFTER=2 FAKE_STATE=STOPPED --
 check "wait-ready: ...30 seconds of it are, which the copy above shortened (#310)" 1 "" cmp -s "$BOX" "$WRDIR/box"
 mkdir "$WRDIR/r"; cat > "$WRDIR/r/incus" <<'SHIM'
