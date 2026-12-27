@@ -718,7 +718,13 @@ colon is written ./a:b.
 
 What comes out of a box is checked before it lands: it keeps the name you asked
 for, and a device, a fifo or a symlink that points outside the copied tree is
-refused, with the link's name. To copy a symlink, name what it points to.
+refused, with the link's name. So is a symlink with '..' behind a name, as in
+a/../b. To copy a symlink, name what it points to.
+
+A directory of that name on the host is never merged into, so a second copy of
+the same directory is refused: remove the first, or name a new path. A file is
+replaced, and so is a symlink, not what it points to. The copy is unpacked in a
+hidden folder beside its destination, so you must be able to write there.
 
 '-' as the host side is stdin or stdout, for one file.
 
@@ -1283,6 +1289,18 @@ show_help() {   # "" → general help
   esac
 }
 
+# Strip whole escape sequences FIRST (while the ESC byte is present), then drop
+# any residual control bytes — otherwise 'tr' alone leaves the visible
+# '[1m[37m' halves behind. Result is clean, readable text.
+#
+# A shared filter, not a line inside the console capture, because #266 gave the
+# capture a second source: an instance log carries qemu's own escapes, and the
+# host side of a failure is no more printable raw than the guest side is.
+strip_ansi() {   # stdin -> stdout: printable ASCII, tab and newline. Nothing else.
+  sed -E $'s/\x1b\\[[0-9;:?]*[ -/]*[@-~]//g; s/\x1b[()#][0-9A-Za-z]//g; s/\x1b[=>PX^_].*?(\x1b\\\\|\x07)//g; s/\x1b.//g' \
+    2>/dev/null | tr -cd '\11\12\40-\176'
+}
+
 # The way out of a box for every copy: <command...> writes a tar stream, and one
 # entry of it lands as $final. What sends the stream is the box, and a box is
 # untrusted, so it is unpacked and judged in a private directory first. That is
@@ -1292,6 +1310,7 @@ show_help() {   # "" → general help
 cp_land() {   # cp_land <the name it must have, or ''> <final> <command...>
   local want="$1" final="$2" parent; shift 2
   parent="$(dirname -- "$final")"
+  case "$parent" in -*) parent="./$parent" ;; esac   # no option of find or tar
   if [ -d "$final" ] && [ ! -L "$final" ]; then
     echo "box: $final already exists as a directory — remove it or pick another destination" >&2; return 1
   fi
@@ -1299,63 +1318,78 @@ cp_land() {   # cp_land <the name it must have, or ''> <final> <command...>
   if [ -e "$final" ] && [ ! -f "$final" ]; then
     echo "box: $final exists and is not a file — pick another destination, or '-' for stdout" >&2; return 1
   fi
-  # tmp is global: the trap runs after this function, also on ^C. The chmod is
-  # for directories the box sent read-only. The incus client's private config
-  # directory goes too, as there is only one EXIT trap.
-  tmp="$(mktemp -d "$parent/.box-cp.XXXXXXXX")" || return 1
-  trap 'chmod -R u+rwx -- "$tmp" 2>/dev/null || true; rm -rf -- "$tmp" ${own_conf:+"$own_conf"}' EXIT
-  "$@" > "$tmp/stream.tar" || return $?
-  # One top entry, no absolute path, no '..', nothing outside that entry: checked
-  # by NAME before anything is written, and by link target after it is unpacked.
-  local names top n
-  names="$(tar -tf "$tmp/stream.tar")" || { echo "box: the box sent an unreadable archive" >&2; return 1; }
-  top="${names%%$'\n'*}"; top="${top%%/*}"
-  case "$top" in ""|.|..) echo "box: refusing the archive: no single top entry" >&2; return 1 ;; esac
-  while IFS= read -r n; do
-    case "$n" in
-      /*|..|../*|*/../*|*/..) echo "box: refusing the archive: unsafe path '$n'" >&2; return 1 ;;
-      "$top"|"$top"/*) ;;
-      *) echo "box: refusing the archive: '$n' is outside '$top'" >&2; return 1 ;;
-    esac
-  done <<<"$names"
-  mkdir -- "$tmp/x"
-  # --no-same-permissions: no setuid or setgid bits, also when root copies.
-  tar -xf "$tmp/stream.tar" -C "$tmp/x" --no-same-owner --no-same-permissions || { echo "box: could not unpack what the box sent" >&2; return 1; }
-  # Read again, as the list above writes a name like 'é' or 'a\b' escaped.
-  top="$(ls -A -- "$tmp/x")"
+  trap cp_clean EXIT
+  if ! tmp="$(mktemp -d -- "$parent/.box-cp.XXXXXXXX" 2>/dev/null)"; then
+    echo "box: cannot write in $parent, where a copy is unpacked before it lands" >&2; return 1
+  fi
+  mkdir -- "$tmp/x" || return 1
+  # tar refuses names with '..', and drops the '/' in front of others. Its words
+  # in English, for the grep below. --no-same-permissions: no setuid or setgid
+  # bits, also when root copies.
+  local rcs=(0 0)
+  "$@" | LC_ALL=C tar -x -f - -C "$tmp/x" --no-same-owner --no-same-permissions 2>"$tmp/err" || rcs=("${PIPESTATUS[@]}")
+  if [ "${rcs[1]}" -ne 0 ]; then
+    # Nothing came, and the other half has said why.
+    if [ "${rcs[0]}" -ne 0 ] && grep -qF 'This does not look like a tar archive' "$tmp/err"; then return "${rcs[0]}"; fi
+    strip_ansi <"$tmp/err" >&2
+    echo "box: could not unpack what the box sent" >&2; return 1
+  fi
+  [ "${rcs[0]}" -eq 0 ] || return "${rcs[0]}"
+  # Everything is judged as it is on disk, where nobody but the caller can change it.
+  local tops top
+  mapfile -d '' -t tops < <(find "$tmp/x" -mindepth 1 -maxdepth 1 -printf '%f\0')
+  [ "${#tops[@]}" -eq 1 ] || { echo "box: refusing the archive: no single top entry" >&2; return 1; }
+  top="${tops[0]}"
   if [ -n "$want" ] && [ "$top" != "$want" ]; then
     printf "box: refusing the archive: it holds %q, not %q — to take it anyway, name a destination that does not exist yet\n" "$top" "$want" >&2; return 1
   fi
   if [ -L "$tmp/x/$top" ]; then
     printf "box: %q is a symlink in the box — name what it points to\n" "$top" >&2; return 1
   fi
-  # Only a directory that its owner may write to can be moved; its mode is put back.
-  local mode=""
-  if [ -d "$tmp/x/$top" ] && [ ! -w "$tmp/x/$top" ]; then
-    mode="$(stat -c %a -- "$tmp/x/$top")" && chmod u+w -- "$tmp/x/$top" || return 1
-  fi
-  # Judged under a name the box cannot know: '../<its own name>/x' points inside
-  # here, and at a neighbour once the tree has another name.
-  local tree="$tmp/${tmp##*/}" special link to
-  mv -T -- "$tmp/x/$top" "$tree" || return 1
   # Written out whole, then judged: a directory that cannot be read is refused too.
-  if ! special="$(find "$tree" ! -type f ! -type d ! -type l)" \
-     || ! find "$tree" -type l -print0 >"$tmp/links" \
-     || ! xargs -0r realpath -mz -- <"$tmp/links" >"$tmp/targets"; then
+  local special to link
+  if ! special="$(find "$tmp/x/$top" ! -type f ! -type d ! -type l)" \
+     || ! find "$tmp/x/$top" -type l -printf '%d %l\0%P\0' >"$tmp/links"; then
     echo "box: refusing the archive: could not read all of it" >&2; return 1
   fi
   if [ -n "$special" ]; then
     echo "box: refusing the archive: it holds a device, a fifo or a socket" >&2; return 1
   fi
-  tree="$(realpath -- "$tree")" || return 1
-  while IFS= read -r -d '' link && IFS= read -r -d '' to <&3; do
-    case "$to" in "$tree"|"$tree"/*) continue ;; esac
-    printf "box: refusing the archive: a symlink in it points outside the copied tree: %q -> %q\n" \
-      "$top/${link#"$tmp/${tmp##*/}/"}" "$(readlink -- "$link")" >&2
+  while IFS= read -r -d '' to && IFS= read -r -d '' link; do
+    link_stays "${to%% *}" "${to#* }" && continue
+    printf "box: refusing the archive: a symlink in it could point outside the copied tree: %q -> %q\n" \
+      "$top/$link" "${to#* }" >&2
     return 1
-  done <"$tmp/links" 3<"$tmp/targets"
-  mv -fT -- "$tree" "$final" || return 1
+  done <"$tmp/links"
+  # Only a directory that its owner may write to can be moved; its mode is put back.
+  local mode=""
+  if [ -d "$tmp/x/$top" ] && [ ! -w "$tmp/x/$top" ]; then
+    mode="$(stat -c %a -- "$tmp/x/$top")" && chmod u+w -- "$tmp/x/$top" || return 1
+  fi
+  mv -fT -- "$tmp/x/$top" "$final" || return 1
   [ -z "$mode" ] || chmod "$mode" -- "$final" || return 1
+}
+
+# Whether a symlink stays in its tree, judged by its text alone: what it leads to
+# may be too long or closed for us to follow, and open to the kernel. '..' may
+# stand only at the start, and once for each directory above the link. The kernel
+# reads those from the directory that holds the link, so they end in the tree;
+# after them it only goes down, or into another link, which begins again from
+# where that one is.
+link_stays() {   # link_stays <its depth, 1 is directly in the tree> <its target>
+  local LC_ALL=C up=0 rest="$2"
+  while [ "$rest" = .. ] || [[ "$rest" == ../* ]]; do
+    rest="${rest#..}"; rest="${rest#/}"; up=$((up + 1))
+  done
+  [ -n "$2" ] && [[ "$rest" != /* && "/$rest/" != */../* ]] && [ "$up" -lt "$1" ]
+}
+
+tmp="" otmp="" own_conf=""   # not from the environment: they are removed
+# The one EXIT trap of a copy, also on ^C. The chmod is for directories that the
+# box sent read-only.
+cp_clean() {
+  [ -z "${tmp:-}" ] || { chmod -R u+rwx -- "$tmp" 2>/dev/null || true; rm -rf -- "$tmp"; }
+  rm -rf -- ${otmp:+"$otmp"} ${own_conf:+"$own_conf"}
 }
 
 # --- box --as NAME cp: the member's half (#278, #287) -------------------------
@@ -1859,18 +1893,6 @@ template_mode_allowed() {
   # The hard demand wins when a future template declares both (#175).
   if [ "$require_vm" = 1 ]; then [ "$effective" = vm ]; return; fi
   [ "$no_container_fallback" != 1 ] || [ "$effective" = vm ] || [ "$requested" = container ]
-}
-
-# Strip whole escape sequences FIRST (while the ESC byte is present), then drop
-# any residual control bytes — otherwise 'tr' alone leaves the visible
-# '[1m[37m' halves behind. Result is clean, readable text.
-#
-# A shared filter, not a line inside the console capture, because #266 gave the
-# capture a second source: an instance log carries qemu's own escapes, and the
-# host side of a failure is no more printable raw than the guest side is.
-strip_ansi() {   # stdin -> stdout: printable ASCII, tab and newline. Nothing else.
-  sed -E $'s/\x1b\\[[0-9;:?]*[ -/]*[@-~]//g; s/\x1b[()#][0-9A-Za-z]//g; s/\x1b[=>PX^_].*?(\x1b\\\\|\x07)//g; s/\x1b.//g' \
-    2>/dev/null | tr -cd '\11\12\40-\176'
 }
 
 # One line of the bundle's index, and it never claims a file that holds nothing
@@ -3679,10 +3701,10 @@ cmd_cp() {
     if [[ "$abs" == */ ]] || [ "$(cp_remote_kind "$inst" "$box" "$abs")" = d ]; then
       usage_error "cp: from stdin, name the remote FILE, not a directory — e.g. $box:${rpath%/}/notes.md"
     fi
-    local stmp; stmp="$(mktemp "${TMPDIR:-/tmp}/box-cp-in.XXXXXXXX")" || die "no private temp file for stdin"
-    cat > "$stmp" || { rm -f -- "$stmp"; die "could not read stdin"; }
-    cp_incus file push -p --uid "$uid" --gid "$gid" --mode 0644 -- "$stmp" "$inst$abs" || { rm -f -- "$stmp"; exit 1; }
-    rm -f -- "$stmp"
+    trap cp_clean EXIT
+    otmp="$(mktemp "${TMPDIR:-/tmp}/box-cp-in.XXXXXXXX")" || die "no private temp file for stdin"
+    cat > "$otmp" || die "could not read stdin"
+    cp_incus file push -p --uid "$uid" --gid "$gid" --mode 0644 -- "$otmp" "$inst$abs" || exit 1
     echo "box: copied stdin → $box:$abs" >&2
     return 0
   fi
@@ -3745,10 +3767,10 @@ cmd_cp() {
     # one remote FILE → stdout. A tree has no single byte stream.
     [ "$(cp_remote_kind "$inst" "$box" "$rsrc")" != d ] \
       || usage_error "cp: $box:$rsrc is a directory — stdout carries one file; tar it in the box first (box exec $box$at_remote -- tar -C … -cf - …)"
-    local otmp; otmp="$(mktemp -d "${TMPDIR:-/tmp}/box-cp-out.XXXXXXXX")" || die "no private temp dir for the pull"
-    cp_land "" "$otmp/f" cp_tar_out "$rsrc" || { rm -rf -- "$otmp"; exit 1; }
-    cat -- "$otmp/f" || { rm -rf -- "$otmp"; die "could not write to stdout"; }
-    rm -rf -- "$otmp"
+    trap cp_clean EXIT
+    otmp="$(mktemp -d "${TMPDIR:-/tmp}/box-cp-out.XXXXXXXX")" || die "no private temp dir for the pull"
+    cp_land "" "$otmp/f" cp_tar_out "$rsrc" || exit 1
+    cat -- "$otmp/f" || die "could not write to stdout"
     echo "box: copied $box:$rsrc → stdout" >&2
     return 0
   fi

@@ -3379,7 +3379,7 @@ check "cp --as: ...and leaves no private temp dir behind" 0 "[]" bash -c "printf
 # A box is untrusted: a stream that would land outside the copy is refused,
 # and nothing is written to the destination.
 mkdir -p "$AC/root/root/evil"; ln -s /etc "$AC/root/root/evil/escape"
-check "cp --as: an archive with a symlink pointing outside the tree is refused" 1 "points outside the copied tree" \
+check "cp --as: an archive with a symlink pointing outside the tree is refused" 1 "could point outside the copied tree" \
   acp work:evil evilout
 check "cp --as: ...and nothing reached the destination" 1 "" test -e "$AC/host/evilout"
 # Lists longer than a pipe holds, so that a reader that stops early ends the
@@ -3387,7 +3387,7 @@ check "cp --as: ...and nothing reached the destination" 1 "" test -e "$AC/host/e
 mkdir -p "$AC/root/root/links" "$AC/root/root/files"
 for i in {1..60}; do ln -s "/etc/$(printf '%04000d' "$i" | sed 's/.\{100\}/&\//g')x" "$AC/root/root/links/$i"; done
 (cd "$AC/root/root/files" && printf '%040d\0' {1..5000} | xargs -0 touch)
-check "cp --as: many symlinks pointing outside are refused like one" 1 "points outside the copied tree" \
+check "cp --as: many symlinks pointing outside are refused like one" 1 "could point outside the copied tree" \
   acp work:links linksout
 check "cp --as: ...and nothing reached the destination" 1 "" test -e "$AC/host/linksout"
 check "cp --as: a big folder that the service refuses is its refusal, not tar's (#318)" 2 "'~name' paths are not expanded" \
@@ -3415,6 +3415,10 @@ import io, sys, tarfile
 out, kind = sys.argv[1:]
 D, F, L = tarfile.DIRTYPE, tarfile.REGTYPE, tarfile.SYMTYPE
 top = [("e", D, "", 0o755)]
+abc = top + [("e/a", D, "", 0o755), ("e/a/b", D, "", 0o755), ("e/a/b/up", L, "../..", 0o777), ("e/f", F, "", 0o644)]
+# As long as a link's target can be, and longer than a path that starts at /.
+deep = "/".join(["d" * 200] * 20 + ["d" * 60])
+folders = ["e/" + deep[:i] for i in range(len(deep)) if deep[i] == "/"] + ["e/" + deep]
 sent = {
     "hidden": top + [("e/d", D, "", 0), ("e/d/l", L, "/etc", 0o777)],
     "newline": top + [("e/l", L, "ok\n/../../x", 0o777)],
@@ -3422,6 +3426,13 @@ sent = {
     "via": top + [("e/a", D, "", 0o755), ("e/a/b", D, "", 0o755), ("e/s", L, "a/b", 0o777), ("e/a/l", L, "../s/../../../x", 0o777)],
     "top": [("e", L, "notes.md", 0o777)],
     "bytes": top + [("e/l", L, "\udcff/../../x", 0o777)],
+    "long": top + [(d, D, "", 0o755) for d in folders] + [("e/" + deep + "/e", L, "/etc/hostname", 0o777), ("e/l", L, deep + "/e", 0o777)],
+    "closedlink": top + [("e/d", D, "", 0o400), ("e/d/e", L, "/etc/hostname", 0o777), ("e/l", L, "d/e", 0o777)],
+    "chain": abc + [("e/l", L, "a/b/up/a/b/up/f", 0o777)],
+    "chainout": abc + [("e/l", L, "a/b/up/../../notes.md", 0o777)],
+    "label": [("e", b"V", "", 0)],
+    "two": top + [("e2", F, "", 0o644)],
+    "up": [("e/../../landed", F, "", 0o644)],
     "fifo": top + [("e/f", tarfile.FIFOTYPE, "", 0o644)],
     "setuid": top + [("e/s", F, "", 0o6755)],
     "through": top + [("e/l", L, "../../..", 0o777), ("e/l/landed", F, "", 0o644)],
@@ -3450,8 +3461,8 @@ evilcp() { # evilcp <kind> <box side> <host side>
     BOX_SHARE_BIN="$BOX" BOX_SHARE_DIR="$AC/shares" "$BOX" --as svc cp "$2" "$3")
 }
 check "cp --as: a link hidden in a directory that cannot be read is refused" 1 "could not read all of it" evilcp hidden work:e out1
-check "cp --as: a link target with a newline before the .. is refused" 1 "points outside" evilcp newline work:e out1
-check "cp --as: a link target that is not text is refused"      1 "points outside" evilcp bytes work:e out1
+check "cp --as: a link target with a newline before the .. is refused" 1 "could point outside" evilcp newline work:e out1
+check "cp --as: a link target that is not text is refused"      1 "could point outside" evilcp bytes work:e out1
 check "cp --as: a fifo is refused"                              1 "a device, a fifo or a socket" evilcp fifo work:e out1
 check "cp --as: a file sent through an earlier link is refused" 1 "could not unpack" evilcp through work:e out1
 check "cp --as: a hard link to a file outside is refused"       1 "could not unpack" evilcp hardlink work:e out1
@@ -3466,13 +3477,25 @@ check "cp --as: a name with an ñ arrives in LC_ALL=C" 0 "copied" accentcp
 check "cp --as: ...under that name" 0 "" test -f "$AC/host/informe-ñ.txt"
 check "cp --as: a read-only directory arrives" 0 "copied" evilcp closed work:e closed
 check "cp --as: ...whole, and still read-only" 0 "[500]" stat -c '[%a]' "$AC/host/closed" "$AC/host/closed/f"
-check "cp --as: a refused read-only tree is cleaned up too"     1 "points outside" evilcp readonly work:e out1
+check "cp --as: a refused read-only tree is cleaned up too"     1 "could point outside" evilcp readonly work:e out1
 check "cp --as: ...nothing of all these landed" 1 "" \
   bash -c "ls -A '$AC/host' | grep -E '^(out1|landed|\.bashrc|\.box-cp)'"
-check "cp --as: a link out of the tree and back in by its own name is refused" 1 "points outside" evilcp asked work:e out1
-check "cp --as: a link that leaves by way of another link is refused" 1 "points outside" evilcp via work:e out1
+check "cp --as: a link out of the tree and back in by its own name is refused" 1 "could point outside" evilcp asked work:e out1
+check "cp --as: a link that leaves by way of another link is refused" 1 "could point outside" evilcp via work:e out1
 check "cp --as: a symlink by itself is refused, as it would point at a neighbour" 1 "is a symlink in the box" evilcp top work:e out1
 check "cp --as: ...none of these landed either" 1 "" test -e "$AC/host/out1" -o -L "$AC/host/out1"
+# A link is judged by its text: what it leads to can be closed to box, or too
+# long for it, and not for the one who opens the copy.
+for k in long closedlink chainout; do
+  check "cp --as: a link that box itself cannot follow is refused ($k)" 1 "refusing the archive" evilcp "$k" work:e "out-$k"
+  check "cp --as: ...and does not land ($k)" 1 "" test -e "$AC/host/out-$k"
+done
+check "cp --as: a link through another one that climbs inside the tree arrives" 0 "copied" evilcp chain work:e outchain
+check "cp --as: ...and leads to the file in it" 0 "" test "$AC/host/outchain/l" -ef "$AC/host/outchain/f"
+check "cp --as: an archive with no entry is refused" 1 "no single top entry" evilcp label work:e outlabel
+check "cp --as: ...so is one with two" 1 "no single top entry" evilcp two work:e outlabel
+check "cp --as: ...and a name that climbs" 1 "could not unpack" evilcp up work:e outlabel
+check "cp --as: ...none of them landed" 1 "" bash -c "ls -A '$AC/host' '$AC' | grep -E '^(outlabel|landed)'"
 check "cp --as: a setuid file arrives" 0 "" evilcp setuid work:e out2
 check "cp --as: ...without the bit" 0 "[755]" stat -c '[%a]' "$AC/host/out2/s"
 (cd "$AC/host" && HANG=1 PATH="$AC/evilbin:$PATH" BOX_SHARE_BIN="$BOX" BOX_SHARE_DIR="$AC/shares" \
@@ -3498,8 +3521,8 @@ evilpcp() { python3 -I "$AC/mktar.py" "$AC/evil.tar" "$1" && EVIL=1 pcp "$2" "$3
 G="$AC/root/root"; mkdir -p "$G/app/bin" "$G/app/lib" "$G/ro"
 echo run > "$G/app/lib/run"; ln -s ../lib/run "$G/app/bin/run"; ln -s lib/run "$G/app/first"
 ln -s /etc/hostname "$G/link"; echo ro > "$G/ro/f"; chmod 500 "$G/ro"; echo c > "$G/café"
-check "cp: a folder with a link to outside is refused" 1 "points outside the copied tree: evil/escape -> /etc" pcp work:evil plain1
-check "cp: ...also into a directory that is there" 1 "points outside" pcp work:evil back
+check "cp: a folder with a link to outside is refused" 1 "could point outside the copied tree: evil/escape -> /etc" pcp work:evil plain1
+check "cp: ...also into a directory that is there" 1 "could point outside" pcp work:evil back
 check "cp: ...and nothing of it landed" 1 "" bash -c "ls -A '$AC/host' '$AC/host/back' | grep -E 'plain1|evil|box-cp'"
 check "cp: links that stay in the folder arrive, with .. in them too" 0 "copied work:/root/app" pcp work:app app1
 check "cp: ...and lead where they led" 0 "run" cat "$AC/host/app1/bin/run"
@@ -3518,7 +3541,35 @@ check "cp: a folder onto a folder of that name is refused" 1 "already exists as 
 check "cp: a pipe as the destination is refused, not replaced" 1 "is not a file" bash -c "$(declare -f pcp); AC='$AC' BOX='$BOX'
   mkfifo '$AC/host/pipe' && pcp work:notes.md pipe"
 check "cp: a path that is not in the box says so" 1 "no such path in the box: " pcp work:nothing got2
-for k in hidden newline bytes fifo through hardlink asked via top readonly; do
+cp_quiet() { pcp work:nothing got2 2>&1 | grep -c 'tar:\|unpack'; }
+check "cp: ...and nothing about an archive" 1 "0" cp_quiet
+mkdir "$AC/host/closed2"; echo old > "$AC/host/closed2/f"; chmod 500 "$AC/host/closed2"
+check "cp: a folder that cannot be written to is said in box's words" 1 "box: cannot write in closed2" pcp work:notes.md closed2/f
+mkdir -p "$AC/host/-dash"
+check "cp: a folder that begins with a dash" 0 "" bash -c "$(declare -f pcp); AC='$AC' BOX='$BOX'
+  pcp -- work:notes.md -dash/x >/dev/null && test -f '$AC/host/-dash/x'"
+mkdir "$AC/host/foo_bar:baz"
+check "cp: a host path with a colon is no other host" 0 "hello" bash -c "$(declare -f pcp); AC='$AC' BOX='$BOX'
+  pcp work:notes.md foo_bar:baz/x >/dev/null && cat '$AC/host/foo_bar:baz/x'"
+# The host's disk is full: tar stops reading, and cuts the box's half off.
+mkdir "$AC/full"
+cat > "$AC/full/tar" <<SHIM
+#!/bin/sh
+[ "\$1" != -x ] || { head -c 512 >/dev/null; echo "tar: f: Cannot write: No space left on device" >&2; exit 2; }
+exec $(command -v tar) "\$@"
+SHIM
+chmod +x "$AC/full/tar"
+cp_full() { PATH="$AC/full:$PATH" pcp work:files full1; }
+check "cp: a full disk is named, and nothing lands" 1 "No space left on device" cp_full
+check "cp: ...as a failure of the unpacking" 1 "box: could not unpack what the box sent" cp_full
+# ^C while the box sends, with stdout as the destination.
+mkdir "$AC/slow" "$AC/tmpdir"
+printf '#!/bin/sh\ncase "$*" in "exec work -- sh -c ["*) exec sleep 30 ;; esac\nexec %q "$@"\n' "$AC/plain/incus" > "$AC/slow/incus"; chmod +x "$AC/slow/incus"
+cp_cut() { (cd "$AC/host" && TMPDIR="$AC/tmpdir" PATH="$AC/slow:$AC/bin:$PATH" timeout -s INT 2 "$BOX" cp work:notes.md - >/dev/null 2>&1); find "$AC/tmpdir" -mindepth 1 | wc -l; }
+check "cp: ^C on the way to stdout leaves no private folder" 0 "0" cp_cut
+cp_env() { mkdir -p "$AC/mine"; tmp="$AC/mine" otmp="$AC/mine" own_conf="$AC/mine" pcp work:nothing got2 >/dev/null 2>&1; test -d "$AC/mine"; }
+check "cp: a 'tmp' in the caller's environment is not taken for box's own" 0 "" cp_env
+for k in hidden newline bytes fifo through hardlink asked via top readonly long closedlink chainout label two up; do
   check "cp: a made-up stream is refused as with --as ($k)" 1 "" evilpcp "$k" work:e out4
 done
 check "cp: a name nobody asked for does not land in a directory" 1 "it holds .bashrc, not notes.md" evilpcp renamed work:notes.md .
