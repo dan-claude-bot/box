@@ -264,7 +264,13 @@ So box moves a card once, and keeps it:
   old host. `box export` refuses, rather than import making an exception.
 
 Only VMs: a container with a card has the host's own driver in it, which is a door
-through the isolation. Only the admin tier, as the card is the whole host's.
+through the isolation. Moving a card is root's, as it is the whole host's; the box
+can be in any project.
+
+`restricted.devices.gpu` of a granted project is `block`, and `allow` only while a box
+in it has a card, since Incus refuses to add the device otherwise. The key
+has no list of addresses, unlike the one for PCI devices. `give` and `take` close every
+granted project that has no card, so an interruption is put right by the next one.
 
 ## Multi-user hosts: access tiers
 

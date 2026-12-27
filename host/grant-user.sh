@@ -21,6 +21,8 @@
 #   5. allow snapshots (incus-user blocks them; box's clone workflow is built
 #      on them)
 #   6. allow backups (blocked too; 'box export' rides the backup API — #70)
+#   6a. block graphics cards (incus-user allows them all; 'box gpu' opens it
+#      for the project that has one)
 #   7. install the shipped box-profile profile into their project
 #
 # Idempotent: every step converges, so re-running (including after a box
@@ -444,6 +446,22 @@ echo "snapshots: allowed"
 # workflows (#70).
 incus project set "$project" restricted.backups allow </dev/null
 echo "backups: allowed ('box export' rides them, #70)"
+
+# 6a. Graphics cards. incus-user lets its projects attach any card of the host,
+# to a container beside the host's own driver, or to a VM, which takes the card from
+# whoever has it. 'box gpu give' opens this for the project that gets one, and
+# closes it when the card leaves. Incus refuses to close it under a device.
+if err="$(incus project set "$project" restricted.devices.gpu block 2>&1 </dev/null)"; then
+  echo "graphics cards: none may be attached, but for one of 'box gpu give'"
+elif [[ "$err" == *"GPU devices are forbidden"* ]]; then
+  echo "NOTE: $user can attach any graphics card of this host, because an instance in $project has one:"
+  echo "        $err"
+  echo "      A card of 'box gpu': closed again by 'box gpu take'. Any other: take the device off, then re-run."
+else
+  echo "box grant: could not close the graphics cards for $project:" >&2
+  echo "  $err" >&2
+  exit 1
+fi
 
 # 6b. A pool of the grant's own (#282). A full tenant pool then fails that
 # tenant and never 'default', which carries every other guest. Created as a

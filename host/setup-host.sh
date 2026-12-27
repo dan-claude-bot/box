@@ -918,7 +918,7 @@ if ! $SUDO systemctl restart box-firewall-early.service box-firewall.service; th
   exit 1
 fi
 
-# Whoever can open it can keep 'box gpu' and 'box start' waiting: Incus's admins.
+# Whoever can open it can keep 'box gpu' and 'box restore' waiting: Incus's admins.
 gpu_lock="${BOX_GPU_ROOT:-}/etc/box/gpu.lock"
 $SUDO touch "$gpu_lock"; $SUDO chgrp incus-admin "$gpu_lock"; $SUDO chmod 0640 "$gpu_lock"
 # The service that keeps a given card at boot comes with 'box gpu give'. Where one

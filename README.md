@@ -737,7 +737,7 @@ the door is per-port, punched and removable at runtime.
 
 ## Give a box a graphics card: `box gpu`
 
-For an NVIDIA card in the host and a VM box (`--vm`), by an admin of the host:
+For an NVIDIA card in the host and a VM box (`--vm`), by whoever can use `sudo` there:
 
 ```sh
 box gpu                          # the cards, and who has them
@@ -748,6 +748,22 @@ box gpu take --restart           # back to the host
 
 A host with more than one card takes its address, as listed: `box gpu give work
 08:00.0`. One box has one card, and one card is in one box.
+
+**Boxes of granted users** are found too, in every project of the host, and listed as
+`user-1001/work`. Where two have a box of that name, box asks which one. The user
+starts, stops and restarts their box with the card; without `sudo` they can neither
+move the card nor take it back.
+
+What `box grant` closes, and `give` opens for one project: attaching cards with plain
+`incus`. Incus knows only all of the host's cards or none. So **as long as a box of a
+user has a card, that user can attach every other graphics card of the host**, to a
+container too, take their own card off, or put it in another box of theirs. A second
+card that must stay out of their reach means: give the first to nobody but an admin's
+box. The user can also keep a snapshot from that time. Incus 6.0, Debian 13's, lets them
+restore it with plain `incus` when the card has gone elsewhere, and start the box with
+it (Incus 7.0 refuses). Then the box that has the card loses it, or Incus hangs until
+that box stops. `take` and `give` name such snapshots: have them deleted. Projects
+granted before this version stay open until `box grant <user>` runs again.
 
 **The card stays the box's until `take`**, while the box is down and over a
 restart of the box or the host. In that time the host cannot use it. Its record is
@@ -804,6 +820,7 @@ A box with a card takes all its memory at the start.
 | `box down --force` | does what you say, but a card cut off like that may not work until the host restarts |
 | `box export` | refused, for snapshots of that time too, as an import takes no such file |
 | `box teardown-host`, `box uninstall` | refused until `box gpu take` |
+| `box revoke --purge` | refused as long as a box of that user has a card |
 
 **After an interruption** (a power cut, ^C) no two boxes have the card. `box gpu`
 says where it is, and `give` or `take` goes on from there.

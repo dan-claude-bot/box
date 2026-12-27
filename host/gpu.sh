@@ -23,6 +23,8 @@ unit="$R/etc/systemd/system/box-gpu.service"; copy="$R/usr/local/sbin/box-gpu"
 PATH="$PATH:/usr/sbin:/sbin"   # rmmod and modprobe, for a root who came by a plain 'su'
 trap '' HUP PIPE   # a terminal that closes does not end this in the middle
 
+echo() { builtin echo "$@" || true; }   # ...nor does a message that nobody can read
+
 die() { echo "box: $*" >&2; exit 1; }
 put() { printf '%s\n' "$1" | tee "$2" >/dev/null; }
 
@@ -74,9 +76,17 @@ kept() {
   if [ -n "$(kept_id "$1")" ]; then echo 1
   elif grep -qsx vfio-pci "$pci/devices/$1/driver_override"; then echo half; fi
 }
-sound_nodes() { cat "$pci/devices/${1%.*}".*/sound/card*/*/dev 2>/dev/null || true; }
+# The card's sound devices, where somebody has one open. The driver counts that,
+# together with its other cards, and every user can read it: 'box start' runs
+# without root, and most hosts play nothing.
+sound_nodes() {
+  local f
+  for f in "$pci/devices/${1%.*}".*; do
+    [ "$(cat "$f/driver/module/refcnt" 2>/dev/null || true)" = 0 ] || cat "$f"/sound/card*/*/dev 2>/dev/null || true
+  done
+}
 
-# address|model|driver|1 or half, see kept|1 when the host's screen is on it|1 when the host has its sound|what is in the way
+# address|model|driver|1 or half, see kept|1 when the host's screen is on it|1 when its sound may be in use|what is in the way
 list() {
   local a gone
   gone="$( [ ! -e "$record" ] || awk '{ print $1 }' "$record")"
@@ -87,7 +97,8 @@ list() {
   done <<<"$({ cards; echo "$gone"; } | sort -u)"
 }
 
-# Every instance on this host with a device of type gpu or pci, by whatever hand:
+# Every instance on this host with a device of type gpu or pci, by whatever hand,
+# a line each, and every other box once, with nothing after its fifth field:
 # project|name|type|status|1 for a box|device type|address|1 when it is as 'box gpu give' adds it|device name
 # The layout of 'incus query' is as in foreign_config of bin/box.
 holders() {
@@ -98,13 +109,16 @@ holders() {
       match($0, /^\t*/); d = RLENGTH; s = substr($0, d + 1); sub(/,$/, "", s)
       if (d == 1 && s == "{") { n = 0; box = ""; next }
       if (d == 1 && s == "}") {
+        shown = 0
         for (i = 1; i <= n; i++) {
           if (type[i] != "gpu" && type[i] != "pci") continue
           if (type[i] == "gpu" && addr[i] == "" && vendor[i] != "" && vendor[i] != "10de") continue
           a = tolower(addr[i]); if (length(a) == 7) a = "0000:" a
           own = (box && at_type == "virtual-machine" && dev[i] == "gpu" && props[i] == " gputype=physical pci=" a " type=gpu") ? 1 : ""
           print project "|" name "|" at_type "|" status "|" box "|" type[i] "|" a "|" own "|" dev[i]
+          shown = 1
         }
+        if (box && !shown) print project "|" name "|" at_type "|" status "|1||||"
         next
       }
       if (!match(s, /^"([^"\\]|\\.)*": /)) next
