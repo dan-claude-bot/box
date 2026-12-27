@@ -3981,7 +3981,7 @@ cmd_rm() {
   [ -z "$devices" ] || pin="$(bounded 15 incus config device get "$inst" eth0 ipv4.address </dev/null)" || pin=""
   # A card whose box is cut off may not reset until the host restarts. So such a
   # box is stopped first, and by its owner; without -f Incus refuses one that runs.
-  hardware="$(hardware_of "$inst" 2>/dev/null)" || hardware=""
+  hardware="$(hardware_of "$inst")" || die "cannot see whether ${args[0]} has a card, so nothing was removed"
   if [ -n "$hardware" ]; then
     require_stopped "$inst" "${args[0]}" "it has a card, and 'rm' would pull the plug on it"
     how=()
@@ -4015,8 +4015,9 @@ cmd_rm() {
     fi
   done
   echo "box: removed ${args[0]}"
-  if [[ "$hardware" == "gpu gpu gputype=physical pci="* ]] && [ -z "$remote" ] && grep -qs "^${hardware##*pci=} " "$GPU_RECORD"; then
-    d="${hardware##*pci=0000:}"; echo "box: its card $d is with nobody now. Back to the host: box gpu take $d"
+  d="$(own_card "$hardware")"
+  if [ -n "$d" ] && [ -z "$remote" ] && grep -qs "^$d " "$GPU_RECORD"; then
+    d="${d#0000:}"; echo "box: its card $d is with nobody now. Back to the host: box gpu take $d"
   fi
   # The box is gone, so a rule that stays is said and is no failure of this.
   while IFS= read -r d; do
@@ -4914,6 +4915,7 @@ hardware_of() {   # hardware_of <instance>[/<snapshot>]
     END { flush() }' <<<"$yaml"
 }
 
+own_card() { sed -n 's/^gpu gpu gputype=physical pci=//p' <<<"$1"; }   # of hardware_of's lines: the card that 'give' added
 gpu_line() { grep "^$1|" <<<"$gpu_cards" || true; }   # gpu_line <address>: its line of 'gpu.sh list'
 
 # The lines of 'gpu.sh holders' about one card, any function of it. A gpu device
@@ -4934,7 +4936,7 @@ gpu_use() {   # gpu_use <address>: sets card, model, driver, kept, dark, why
 
 # The card that was named, or the only one it can be.
 gpu_pick() {   # gpu_pick <as typed, or ''> <the addresses it can be>
-  local typed="${1,,}" n all
+  local typed="${1,,}" n all said
   if [ -n "$typed" ]; then
     [[ ! "$typed" =~ ^[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]] || typed="0000:$typed"
     if [[ ! "$typed" =~ ^[0-9a-f:.]+$ ]] || [ -z "$(gpu_line "$typed")" ]; then usage_error "no NVIDIA card '$1' in this host (see: box gpu)"; fi
@@ -4943,7 +4945,8 @@ gpu_pick() {   # gpu_pick <as typed, or ''> <the addresses it can be>
   n="$(grep -c . <<<"$2" || true)"
   if [ "$n" -ne 1 ]; then
     all="${2//$'\n'/ }"; all="${all//0000:/}"
-    usage_error "more than one card: $all. Name one, as in: box gpu ${args[0]}${args[1]:+ ${args[1]}} ${all%% *}"
+    said="${args[*]:0:2}"
+    usage_error "more than one card: $all. Name one, as in: box gpu $said ${all%% *}"
   fi
   gpu_use "$2"
 }
@@ -5031,7 +5034,7 @@ gpu_list() {
 gpu_give() {
   local box="${args[1]}" mine other stop=() again want free
   [[ "$box" =~ ^[A-Za-z0-9-]+$ ]] || usage_error "'$box' is not the name of a box"
-  inst="$(resolve_box "$box")"
+  local resolved; resolved="$(resolve_box "$box")"; inst="$resolved"
   [ "$(inst_type_of "$inst")" = virtual-machine ] \
     || die "$box is a container: a card there would mean the host's own driver inside the box. Give it to a VM box"
   gpu_lock || exit 1
@@ -5067,7 +5070,7 @@ gpu_give() {
   # Who has it is known by now, and this is the last thing that can say no
   # without a trace: a host that uses the card. No box runs with it then.
   if [ "$driver" != vfio-pci ]; then
-    echo "box: the host lets go of $short ($model)"
+    echo "box: taking $short ($model) from the host"
     gpu_as_root bash "$root/host/gpu.sh" claim "$card" || die "$short stays where it is"
   fi
   gpu_stop ${stop[@]+"${stop[@]}"}
@@ -5146,11 +5149,11 @@ cmd_gpu() {
 gpu_ready() {   # gpu_ready <instance>: false, with the reason, when it must not start
   local b="${1##*:}" has others
   [ -z "$remote" ] && [ "$(box_tier)" = admin ] || return 0
-  gpu_cards="$(gpu_host list)" || return 0
+  gpu_cards="$(gpu_host list)" || { echo "box: cannot read this host's cards, so $b is not started" >&2; return 1; }
   [ -n "$gpu_cards" ] || return 0
-  has="$(hardware_of "$1" 2>/dev/null)" || return 0
-  [[ "$has" == "gpu gpu gputype=physical pci="* ]] || return 0   # what is given by hand stays Incus's
-  card="${has##*pci=}"
+  has="$(hardware_of "$1")" || { echo "box: cannot see whether $b has a card, so it is not started" >&2; return 1; }
+  card="$(own_card "$has")"
+  [ -n "$card" ] || return 0   # what is given by hand stays Incus's
   [ -n "$(gpu_line "$card")" ] || return 0   # no card of this host: Incus says so itself
   gpu_lock || return 1
   gpu_cards="$(gpu_host list)" || return 1

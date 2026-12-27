@@ -14475,6 +14475,10 @@ check "gpu: ...Incus is not asked" 1 "" grep -q '^incus start' "$GH/log"
 check "gpu: ...restart too" 1 "Incus could hang the host" g restart work
 check "gpu: ...start all starts the others" 1 "started lab" g start all
 check "gpu: ...listed" 0 "not kept for it: box gpu give work 08:00.0" g gpu
+check "gpu: ...an Incus that does not say what the box has: not started" 1 "cannot see whether work has a card" gpu_env FAKE_FAILS='config show *' "$GT/bin/box" start work
+printf 'address=0000:03:00.0\ntype=pci\n' > "$GH/inst/work/devices/audio"
+check "gpu: ...nor with another PCI device listed before the card" 1 "Put it right" g start work
+rm "$GH/inst/work/devices/audio"
 check "gpu give: ...and puts it right" 0 "work has the card" g gpu give work
 check "gpu: ...so that it starts" 0 "started work" g start work
 rm -rf "$GH/sys/bus/pci/devices/0000:08:00.0"; echo Stopped > "$GH/inst/work/status"
@@ -14531,6 +14535,7 @@ check "restore: a running box with a card is stopped first" 1 "box down work" g 
 check "restore: ...and one whose snapshot has one" 1 "box down lab" g restore lab with --force
 check "restore: ...a snapshot that is not there is Incus's to refuse" 1 "Instance snapshot not found" g restore lab nix --force
 check "rm: a running box with a card is stopped first" 1 "box down work" g rm work --force
+check "rm: ...or when Incus does not say whether it has one" 1 "nothing was removed" gpu_env FAKE_FAILS='config show *' "$GT/bin/box" rm work --force
 check "rm: ...it is still there" 0 "Running" cat "$GH/inst/work/status"
 # shellcheck disable=SC2016  # expands in there
 check "export: a box with a card" 1 "work has a card, and 'box import' would refuse the file" bash -c '"$@"' _ env BOX_GPU_ROOT="$GH" FAKE_UID=1000 FAKE_GROUPS=incus-admin PATH="$GB:$SHIMDIR:$NOSUDO" bash -c '"$1" down work >/dev/null; "$1" export work "$2"' _ "$GT/bin/box" "$GW/x.tar.gz"
