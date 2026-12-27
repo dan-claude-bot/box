@@ -3513,7 +3513,7 @@ cat > "$AC/pull" <<SHIM
 #!/usr/bin/env bash
 case "\$*" in
   "exec work -- sh -c if "*) ;;
-  "exec work -- sh -c "*) [ -z "\${EVIL:-}" ] || exec cat "$AC/evil.tar" ;;
+  "exec work -- sh -c "*) [ -z "\${EVIL:-}" ] || { cat "$AC/evil.tar"; exit "\${EVIL_RC:-0}"; } ;;
   "file pull -r -- "*) exec cp -r --no-preserve=mode -P -- "$AC/root/\${4#work/}" "\$5" ;;
   "file pull -- "*) exec cp -P -- "$AC/root/\${3#work/}" "\$4" ;;
 esac
@@ -3547,6 +3547,12 @@ check "cp: a pipe as the destination is refused, not replaced" 1 "is not a file"
 check "cp: a path that is not in the box says so" 1 "no such path in the box: " pcp work:nothing got2
 cp_quiet() { pcp work:nothing got2 2>&1 | grep -c 'tar:\|unpack'; }
 check "cp: ...and nothing about an archive" 1 "0" cp_quiet
+# The box's half fails without a word: after a whole archive, and before any.
+cp_mute() { EVIL_RC=137 evilpcp chain work:e mute1; }
+check "cp: a half that fails in silence is said" 1 "box: the copy ended early, nothing was copied" cp_mute
+check "cp: ...and that is true" 1 "" test -e "$AC/host/mute1"
+cp_empty() { : > "$AC/evil.tar"; EVIL=1 EVIL_RC=137 pcp work:e mute1; }
+check "cp: ...also when nothing came" 1 "box: the copy ended early, nothing was copied" cp_empty
 mkdir "$AC/host/closed2"; echo old > "$AC/host/closed2/f"; chmod 500 "$AC/host/closed2"
 check "cp: a folder that cannot be written to is said in box's words" 1 "box: cannot write in closed2" pcp work:notes.md closed2/f
 mkdir -p "$AC/host/-dash"
@@ -4870,6 +4876,11 @@ check "clone: gets its machine-id template before its first start (#311)" 0 "" \
 IDCLONE="$MWORK/id-clone.log"
 idclone() { FAKE_IDSTATE="$MWORK/id" mintbox "$IDCLONE" new --name w2 --from work/authed; }
 idclone_old() { FAKE_OLD_ID=1 idclone; }
+# The stamp of an older box, out of a stranger's file.
+clone_user() { printf 'user.box.template %s\nuser.box.user %b\n' "$1" "$2" > "$MWORK/user.cfg"; FAKE_CFG="$MWORK/user.cfg" idclone; }
+check "clone: a plain user name is in the command to copy" 0 "'box shell --user dev w2'" clone_user staging dev
+check "clone: ...one with shell text is not" 0 "'box shell w2'" clone_user staging 'x;reboot'
+check "clone: ...nor one with escape codes" 0 "'box shell --user claude w2'" clone_user claude 'x\033[2J'
 check "clone: a guest that has its new machine-id is handed over (#311)" 0 "taken at its first boot" idclone
 check "clone: ...without a restart (#311)" 1 "" grep '^incus restart' "$IDCLONE"
 check "clone: a guest that kept its source's is reset (#311)" 0 "giving the instance its own identity" idclone_old
@@ -5881,7 +5892,8 @@ case "$1" in
         read -r now rest < "$WSTATE/states" || now=""
         [ -z "$rest" ] || echo "$rest" > "$WSTATE/states"
         echo "$now" > "$WSTATE/now"; echo "$now" ;;
-  config) cat "$WSTATE/id" ;;
+  config) [ "$(grep -c '^config ' "$WSTATE/log")" -gt "${FAKE_ID_BLINKS:-0}" ] || exit 1
+          cat "$WSTATE/id" ;;
   start) [ -z "${FAKE_START_FAILS:-}" ] || { echo "Error: no" >&2; exit 1; }
          echo "${FAKE_AFTER_START:-RUNNING}" > "$WSTATE/states"; echo 0 > "$WSTATE/execs" ;;
   exec) n=$(( $(cat "$WSTATE/execs") + 1 )); echo "$n" > "$WSTATE/execs"
@@ -5947,6 +5959,11 @@ check "wait_agent: somebody else's box of that name is not started" 1 "It was le
 check "wait_agent: ...no start at all" 1 "0" starts_made
 check "wait_agent: nor when Incus names no id" 1 "It was left alone" taken ""
 check "wait_agent: ...no start at all" 1 "0" starts_made
+check "wait_agent: an Incus that does not say the id once is asked again" 0 "ANSWERED" waits "RUNNING" FAKE_ANSWERS=1 FAKE_ID_BLINKS=1
+check "wait_agent: ...within the same five minutes, here 3 seconds" 1 "Incus did not say within 5 minutes" \
+  waits "RUNNING" FAKE_ANSWERS=1 FAKE_ID_BLINKS=999 FAKE_MINUTES=3
+blink_start() { waits "STOPPED" FAKE_ANSWERS=1 FAKE_ID_BLINKS=1; }
+check "wait_agent: ...but nothing is started without that answer" 1 "It was left alone" blink_start
 taken_up() { THERE=b-2 waits "RUNNING" FAKE_ANSWERS=1 REMOTE=lab: NAME=lab:work FAKE_FILTER='lab:^work$'; }
 check "wait_agent: one that runs is not handed over" 1 "box info work --remote lab" taken_up
 rm -rf "$WDIR"
@@ -6100,6 +6117,11 @@ check "info: a clone says so, and names the box it came from (#103)" \
 # on 'asked' precisely so absence renders as silence rather than as a guess;
 # TYPE above still reports VM off the instance type, so nothing is lost.
 info_has_mode() { infobox "$1" | grep -q '^MODE'; }
+info_snaps() { FAKE_SNAPS="$1" bash -c "$(declare -f infobox | sed 's/MACHINE,0/MACHINE,2/'); MSHIM='$MSHIM' BOX='$BOX'; infobox '$STAMPED'"; }
+check "info: a snapshot's name goes into the command to copy" 0 "--from work/authed" info_snaps $'authed,2026/01/01,,NO\nb,2026/01/01,,NO\n'
+check "info: ...but none with shell text, out of a stranger's file" 0 "--from work/b" info_snaps $'a;reboot,2026/01/01,,NO\nb,2026/01/01,,NO\n'
+info_esc() { info_snaps $'a\033]0;x\007,2026/01/01,,NO\n' | od -An -c | grep -c '033\|007'; }
+check "info: ...and escape codes are not printed" 1 "0" info_esc
 check "info: a clone prints no MODE line — nobody asked IT anything (#103)" 1 "" \
   info_has_mode "$CLONECFG"
 check "info: ...while TYPE still reports what it actually is (#103)" \
@@ -6228,7 +6250,9 @@ case "$*" in
         *) echo "Error: Failed importing backup: Failed loading profiles ($_p) for instance: Profile not found" >&2
            exit 1 ;;
       esac
-    done ;;
+    done
+    [ -z "${FAKE_IMPORT_ENDS:-}" ] || exit "$FAKE_IMPORT_ENDS" ;;
+  "list "*"--columns n") [ -z "${FAKE_LIST_DEAD:-}" ] || exit 1; echo "${FAKE_LEFT:-}" ;;
   "config device list "*)
     [ -z "${FAKE_DEVICES_DEAD:-}" ] || { echo "Error: no devices today" >&2; exit 1; }
     printf '%s\n' "${FAKE_DEVICES-}" ;;
@@ -7124,6 +7148,13 @@ import_whole() { importbox "$CLOG" "" | grep -c "ended before"; }
 check "import: ...one that went through does not" 1 "0" import_whole
 incus_refuses() { importbox "$CLOG" "" gone box-profile | grep -c "ended before"; }
 check "import: ...nor one that Incus refused" 1 "0" incus_refuses
+# Incus's client fails, and Incus may finish: it has the name, says nothing, or
+# the client was killed while Incus still unpacks.
+import_left() { FAKE_IMPORT_ENDS="$1" FAKE_LEFT="$2" FAKE_LIST_DEAD="${3:-}" importbox "$CLOG" ""; }
+check "import: a failed one that left a 'work' says so" 1 "ended before 'work' was checked" import_left 1 work
+check "import: ...and to look whose it is before it is removed" 1 "somebody else's: incus config show work" import_left 1 work
+check "import: ...so does one where Incus does not answer" 1 "ended before 'work' was checked" import_left 1 "" 1
+check "import: ...and one whose client was killed" 1 "ended before 'work' was checked" import_left 137 ""
 check "import: --force does not skip this" 1 "config raw.lxc" forced
 escapes() { printf 'user.box.origin mint\033]0;x\007\n' > "$IWORK/esc.cfg"; box_cfg_of "$IWORK/esc.cfg"; }
 box_cfg_of() { (eval "$(sed -n '/^strip_ansi()/,/^}/p;/^box_cfg()/p' "$BOX")"; FAKE_INCUS_LOG=/dev/null FAKE_CFG="$1" PATH="$ISHIM:$PATH" box_cfg work user.box.origin | od -An -c); }
