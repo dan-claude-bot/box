@@ -4745,6 +4745,7 @@ up() { [ "$(grep -cE '^incus start (lab:)?w5' "$FAKE_INCUS_LOG")" -ge "$FAKE_UP_
 case "${*/lab:/}" in
   "list ^w5$ "*"--columns s") if up; then echo RUNNING; else echo STOPPED; fi; exit ;;
   "exec w5 -- true") up; exit ;;
+  "exec w5 -- env "*" cloud-init "*) [ -z "${FAKE_CLOUD_FAILS:-}" ] || exit 1 ;;
   "exec w5 -- sh -c "*nocloud-net*)
     printf 'seed looked for\n' >> "$FAKE_INCUS_LOG"
     [ "$(grep -c '^seed looked for' "$FAKE_INCUS_LOG")" -gt "${FAKE_MUTE:-0}" ] || exit 1
@@ -4782,6 +4783,19 @@ lost_far() { FAKE_SNAPS="pristine,x" lost 2 "$1" --from work/authed --remote lab
 check "clone --remote: the hint to wait names the remote (#311)" 0 "box wait-ready w5 --booted --remote lab" lost_far w5
 check "clone --remote: ...so does the one to clone the snapshot (#311)" 0 "box new --name <new> --from w5/pristine --remote lab" lost_far w5
 check "clone --remote: ...and the one to remove a box that is refused (#307)" 1 "(box rm w5 --remote lab)" lost_far work
+mint_far() { lost 1 w5 --container --remote lab; }
+mint_far_fails() { FAKE_CLOUD_FAILS=1 mint_far; }
+check "mint --remote: so does the hint to enter it" 0 "box shell w5 --remote lab" mint_far
+check "mint --remote: ...the one to restore it" 0 "box restore w5 pristine --remote lab" mint_far
+check "mint --remote: ...the one to look at it when it is incomplete" 1 "box incus w5 --remote lab -- exec {}" mint_far_fails
+check "mint --remote: ...and the one to remove it then" 1 "box rm w5 --remote lab" mint_far_fails
+# Read off the source, so that a new hint cannot leave it out. An import has no
+# --remote, and a usage line is not a command to copy.
+# shellcheck disable=SC2016  # the $-words are bin/box's
+hints_without_remote() {
+  grep -nE "(echo|die|usage_error) .*box ([a-z-]+ )+(--from )?[$](box|name|2|[{](args|1))" "$BOX" | grep -vF -e '$at_remote' -e '"usage: '
+}
+check "every hint that names a box names its remote" 1 "" hints_without_remote
 check "clone: one that has its own seed after the extra start is handed over (#307)" 0 "cloned" lost 2 w5 --from work/authed
 check "clone: one that still has its source's is not (#307)" 1 "the box is incomplete" lost 2 work --from work/authed
 check "mint: without an extra start nobody looks for the seed (#307)" 1 "" grep -q nocloud-net "$MLOG"
@@ -5637,7 +5651,7 @@ waits() {   # waits "<states>" [VAR=val ...] — wait_agent, out of bin/box
     set -euo pipefail
     die() { echo "box: $*" >&2; exit 1; }
     agent_forensics() { echo "FORENSICS: $2" >&2; echo FORENSICS >> "$WSTATE/log"; }
-    started_again=0 made_id=b-1 remote="${REMOTE:-}"
+    started_again=0 made_id=b-1 remote="${REMOTE:-}" at_remote="${REMOTE:+ --remote ${REMOTE%:}}"
     for f in still_ours exact_list exact_state bounded instance_is_running stays_down start_again wait_agent; do
       eval "$(awk "/^$f\(\) \{/,/^\}/" "$1" | sed "s/bounded 15 /bounded 1 /; s/SECONDS + 300/SECONDS + ${FAKE_MINUTES:-300}/")"
     done

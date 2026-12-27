@@ -9,7 +9,7 @@ root="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 # ^C ends box, also where the call under way takes the signal for itself and
 # box would go on after it (#307).
 trap 'exit 130' INT
-remote=""; mode="auto"; name=""; from=""; template=""; size=""; user=""
+remote=""; at_remote=""; mode="auto"; name=""; from=""; template=""; size=""; user=""
 force=0; json=0; want_help=0; cp_stream=""
 cpu=""; memory=""; disk=""; instance_only=0
 autostart=0; require_vm=0   # boot demands as flags (#288)
@@ -1481,7 +1481,7 @@ while [ $# -gt 0 ]; do
     --cpu) [ $# -ge 2 ] || usage_error "--cpu needs a value"; cpu="$2"; shift 2 ;;
     --memory) [ $# -ge 2 ] || usage_error "--memory needs a value"; memory="$2"; shift 2 ;;
     --disk) [ $# -ge 2 ] || usage_error "--disk needs a value"; disk="$2"; shift 2 ;;
-    --remote) [ $# -ge 2 ] || usage_error "--remote needs a value"; remote="$2:"; shift 2 ;;
+    --remote) [ $# -ge 2 ] || usage_error "--remote needs a value"; remote="$2:"; at_remote=" --remote $2"; shift 2 ;;
     --vm) mode=vm; shift ;;
     --container) mode=container; shift ;;
     --instance-only) instance_only=1; shift ;;
@@ -1546,7 +1546,7 @@ resolve_box() {
     # Once it answers it is asked again: the first question may have come too early.
     bounded 10 incus list ${remote:+"$remote"} --format csv --columns n >/dev/null 2>&1 </dev/null \
       || die "the incus daemon is not answering — diagnose it: box doctor"
-    has_box_tag "$i" || die "no such box: $box (see 'box list')"
+    has_box_tag "$i" || die "no such box: $box (see 'box list$at_remote')"
   fi
   echo "$i"
 }
@@ -1595,7 +1595,7 @@ require_stopped() {
   local i="$1" box="$2" why="${3:-Incus needs it stopped for this}" st; st="$(exact_state "$i")" || st=""
   case "$st" in
     STOPPED|Stopped|stopped) return 0 ;;
-    *) die "box '$box' is ${st:-not stopped} — $why. Stop it: box down $box" ;;
+    *) die "box '$box' is ${st:-not stopped} — $why. Stop it: box down $box$at_remote" ;;
   esac
 }
 
@@ -2073,7 +2073,7 @@ still_ours() {   # $1 = instance
   [ -n "$made_id" ] || return 0
   now="$(bounded 15 incus config get "$1" user.box.id </dev/null 2>/dev/null)" || now=""
   [ "$now" = "$made_id" ] \
-    || die "box cannot see that '${1##*:}' is still the box this run made: another one may have its name now. It was left alone. Look at it: box info ${1##*:}${remote:+ --remote ${remote%:}}"
+    || die "box cannot see that '${1##*:}' is still the box this run made: another one may have its name now. It was left alone. Look at it: box info ${1##*:}$at_remote"
 }
 
 # The one extra start (#307). On a new VM's first reboot Incus 6.0 sometimes
@@ -2117,7 +2117,7 @@ seed_arrived() {   # $1 = an instance 'new' made, its agent answering
     end="the box is incomplete"
   fi
   agent_forensics "$1" "$1 runs after its second start, but $what"
-  die "$end, so refusing to hand it over. Remove it (box rm ${1##*:}${remote:+ --remote ${remote%:}}) and make it again (#307)"
+  die "$end, so refusing to hand it over. Remove it (box rm ${1##*:}$at_remote) and make it again (#307)"
 }
 
 # Five minutes, not three: the first VM launch on a fresh pool unpacks the
@@ -2446,7 +2446,7 @@ snapshot_mark() {
     echo "box: NOT taking the '$label' snapshot — this host's storage pool is the 'dir'" >&2
     echo "box: driver, which has no copy-on-write, so the mark would be a full multi-GB copy" >&2
     echo "box: of the root disk on every mint rather than the near-free btrfs one." >&2
-    echo "box: take it by hand if you want it here:  box snapshot $name $label" >&2
+    echo "box: take it by hand if you want it here:  box snapshot $name $label$at_remote" >&2
     echo "box: or fix the host (btrfs is what 'box setup-host' installs by default)." >&2
     return 0
   fi
@@ -2466,7 +2466,7 @@ snapshot_mark() {
     return 0
   fi
   marks="$marks $label"
-  echo "box: roll back to it any time with:  box restore $name $label"
+  echo "box: roll back to it any time with:  box restore $name $label$at_remote"
 }
 
 # Did THIS run actually create <label>? The only honest source for a message
@@ -2669,7 +2669,7 @@ narrate_resources() {   # narrate_resources <instance> <box-name>
   # indistinguishable from the bug, and the operator's next move ('box info')
   # is the same one either way.
   if [ "${#parts[@]}" -eq 0 ]; then
-    echo "box: incus reported no resource figures for '$box' — 'box info $box' has"
+    echo "box: incus reported no resource figures for '$box' — 'box info $box$at_remote' has"
     echo "box: whatever the instance carries."
     return 0
   fi
@@ -2682,7 +2682,7 @@ narrate_resources() {   # narrate_resources <instance> <box-name>
   # attached — and test/cli.sh runs these lines verbatim, so a trailing clause
   # is not a style question here, it is arguments.
   echo "box: to change them ({} is where the box name goes, 'box help incus'):"
-  echo "box:   box incus $box -- config set {} limits.cpu <n>"
+  echo "box:   box incus $box$at_remote -- config set {} limits.cpu <n>"
 }
 
 # Resolve the public fresh-mint arguments to one internal seed. Kept before the
@@ -2847,7 +2847,7 @@ cmd_new() {
     fi
     echo "box: cloned $srcref — isolation and auth state carry over from the source."
     echo "box: cloud-init runs its first-boot steps again in a clone. To wait until it has finished:"
-    echo "box:   box wait-ready $name --booted${remote:+ --remote ${remote%:}}"
+    echo "box:   box wait-ready $name --booted$at_remote"
     # A clone gets NO 'pristine' of its own (#104). cloud-init does run its
     # first-boot steps again, because Incus gives a copy a new instance-id, but
     # on a disk the source has used, so the pristine MOMENT never happens here —
@@ -2879,10 +2879,10 @@ cmd_new() {
     if grep -q '^pristine,' <<<"$snaps"; then
       echo "box: it inherited the source's snapshots, 'pristine' among them. Clone one rather than"
       echo "box: restoring it here, where it would bring the source's network identity along:"
-      echo "box:   box new --name <new> --from $name/pristine${remote:+ --remote ${remote%:}}"
+      echo "box:   box new --name <new> --from $name/pristine$at_remote"
     else
       echo "box: no 'pristine' mark here — a clone has no pristine moment to capture, and box"
-      echo "box: will not label the source's state as one. 'box info $name' lists what it did inherit."
+      echo "box: will not label the source's state as one. 'box info $name$at_remote' lists what it did inherit."
     fi
   else
     local m extra=()
@@ -3016,9 +3016,9 @@ cmd_new() {
         echo "box: 'incus launch' OVERRAN its ${budget}s budget (killed), and Incus had made the" >&2
         echo "box: instance: a slow launch, not the #93 client wedge. Removing what it made..." >&2
         bounded 30 incus delete --force "$instance" </dev/null >/dev/null 2>&1 \
-          || die "$late, and what it made could not be removed. Remove it, then retry: box rm $name${remote:+ --remote ${remote%:}}"
+          || die "$late, and what it made could not be removed. Remove it, then retry: box rm $name$at_remote"
       elif ! there="$(exact_list "$instance" n 2>/dev/null)"; then
-        die "$late, and Incus does not say whether there is an instance '$name' now. Nothing was removed. Look before you retry: box list${remote:+ --remote ${remote%:}}"
+        die "$late, and Incus does not say whether there is an instance '$name' now. Nothing was removed. Look before you retry: box list$at_remote"
       elif [ -n "$there" ]; then
         if [ -z "$bid" ] || [ -z "$got" ]; then die "$late. There is an instance '$name', and box cannot tell whether this run made it, so it was left alone. Look at it, then remove it or take another name: incus info $instance"; fi
         die "$late. There is an instance '$name' that this run did not make, and it was left alone. Take another name"
@@ -3028,7 +3028,7 @@ cmd_new() {
         echo "box: hangs with NO server-side operation ('incus operation list' is empty, the" >&2
         echo "box: daemon journal is quiet). An immediate retry of the exact same 'box new' has" >&2
         echo "box: been observed to succeed, both times it was measured. If Incus is still at it" >&2
-        echo "box: instead, the retry says that the name is taken: see 'box list' then." >&2
+        echo "box: instead, the retry says that the name is taken: see 'box list$at_remote' then." >&2
       fi
       echo "box: if it persists, diagnose the host:  box doctor" >&2
       echo "box: (a genuinely slower mint can raise the budget: BOX_LAUNCH_TIMEOUT=<seconds>)" >&2
@@ -3055,7 +3055,7 @@ cmd_new() {
     wait_agent "$instance"
     seed_arrived "$instance"
     echo "box: waiting for phase-1 (cloud-init)..."
-    echo "box: (its full narration, live:  incus exec $name -- tail -f /var/log/cloud-init-output.log)"
+    echo "box: (its full narration, live:  incus exec $instance -- tail -f /var/log/cloud-init-output.log)"
     # A failed cloud-init used to print a screen of dots and the word "error",
     # with nothing to act on — the box's own log holds the reason, and nobody
     # was told it existed. Show it, and leave the box up to inspect.
@@ -3083,8 +3083,8 @@ cmd_new() {
       printf '  %s\n' "${cloud_errors//$'\n'/$'\n  '}" >&2
       echo >&2
       echo "box: '$name' is still up — inspect it, then delete it:" >&2
-      echo "  box incus $name -- exec {} -- tail -50 /var/log/cloud-init-output.log" >&2
-      echo "  box rm $name" >&2
+      echo "  box incus $name$at_remote -- exec {} -- tail -50 /var/log/cloud-init-output.log" >&2
+      echo "  box rm $name$at_remote" >&2
       echo "box: a failed mint is usually the HOST's fault (a wedged daemon, a dnsmasq" >&2
       echo "  not serving, a VPN resolver the box inherits). Diagnose it:  box doctor" >&2
       die "cloud-init failed — the box is incomplete, so refusing to hand it over"
@@ -3138,16 +3138,16 @@ cmd_new() {
   local lu; lu="$(bounded 60 incus config get "$instance" user.box.user 2>/dev/null || true)"
   if [ -z "$lu" ] && { [ "$eff" = claude-box ] || [ "$eff" = claude ]; }; then lu=claude; fi
   if [ "$eff" = claude-box ] || [ "$eff" = claude ]; then
-    echo "box: ready — 'box shell --user $lu $name'. Log into Claude inside: run 'claude' then /login."
+    echo "box: ready — 'box shell --user $lu $name$at_remote'. Log into Claude inside: run 'claude' then /login."
   elif [ "$eff" = staging-box ] || [ "$eff" = staging ]; then
     # Server-CLASS and creds-free: the posture and the tailnet join are both
     # operator-run now, and the join always was — it holds a key box must
     # never see. 'box root' is the door (#176); what to run behind it is the
     # README's, not box's.
-    echo "box: ready — 'box shell${lu:+ --user $lu} $name'. The server posture is yours to converge, from"
-    echo "box: inside the box ('box root $name') — the tailnet join included."
+    echo "box: ready — 'box shell${lu:+ --user $lu} $name$at_remote'. The server posture is yours to converge, from"
+    echo "box: inside the box ('box root $name$at_remote') — the tailnet join included."
   else
-    echo "box: ready — 'box shell $name'."
+    echo "box: ready — 'box shell $name$at_remote'."
   fi
 }
 
@@ -3201,7 +3201,7 @@ short_type() {
 list_all() {
   local rows; rows="$(boxes_csv)"
   if [ -z "$rows" ]; then
-    echo "box: no boxes yet — create one with: box new --name work" >&2
+    echo "box: no boxes yet — create one with: box new --name work$at_remote" >&2
     return 0
   fi
   {
@@ -3221,7 +3221,7 @@ list_all() {
 # guess we can answer, not a surprise: point at the command that does want one.
 cmd_list() {
   if [ "${#args[@]}" -ge 1 ] && [ -n "${args[0]}" ]; then
-    die "list takes no box — for one box, use: box info ${args[0]}"
+    die "list takes no box — for one box, use: box info ${args[0]}$at_remote"
   fi
   if [ "$json" -eq 1 ]; then
     incus list ${remote:+"$remote"} "user.box=1" --format json
@@ -3318,7 +3318,7 @@ cmd_info() {
 
   rows="$(boxes_csv)"
   row="$(awk -F, -v b="$box" '$1 == b { print; exit }' <<<"$rows")"
-  [ -n "$row" ] || die "no such box: $box (see 'box list')"
+  [ -n "$row" ] || die "no such box: $box (see 'box list$at_remote')"
 
   local state type snaps
   IFS=, read -r _ state type snaps <<<"$row"
@@ -3355,7 +3355,7 @@ cmd_info() {
     ''|0)
       echo "SNAPSHOTS  (none)"
       echo
-      echo "Take one:   box snapshot $box authed"
+      echo "Take one:   box snapshot $box authed$at_remote"
       return 0 ;;
   esac
   echo "SNAPSHOTS"
@@ -3366,7 +3366,7 @@ cmd_info() {
     printf '  %-14s%s\n' "$sname" "$taken"
   done < <(incus snapshot list "$inst" --format csv 2>/dev/null)
   echo
-  echo "Clone one:  box new --name <new> --from $box/${first:-<snapshot>}"
+  echo "Clone one:  box new --name <new> --from $box/${first:-<snapshot>}$at_remote"
 }
 
 # One call that returns when the box can be used (#310). It asks once a second:
@@ -3385,7 +3385,7 @@ cmd_wait_ready() {
       if ! said="$(last_line_of_list "$inst" n,user.box)"; then
         why="Incus did not answer${said:+: $said}"; sleep 1; continue
       fi
-      [ "$said" = "$box,1" ] || die "no such box: $box (see 'box list')"
+      [ "$said" = "$box,1" ] || die "no such box: $box (see 'box list$at_remote')"
       known=1 why=""
     fi
     # 15 seconds at most: one call that hangs must not use up the whole wait.
@@ -3399,7 +3399,7 @@ cmd_wait_ready() {
       case "$said" in
         running)  echo "ready: $box"; return 0 ;;
         degraded) echo "ready: $box"
-                  echo "box: note — $box has started, but some of its units failed: box exec $box -- systemctl --failed" >&2
+                  echo "box: note — $box has started, but some of its units failed: box exec $box$at_remote -- systemctl --failed" >&2
                   return 0 ;;
         ?*)       why="its system says: $said" ;;
       esac
@@ -3410,7 +3410,7 @@ cmd_wait_ready() {
         STOPPED|ERROR)
           down="${down:-$SECONDS}" why="it is stopped or failed"
           if [ $((SECONDS - down)) -ge 30 ]; then
-            echo "box: $box is not running, so it will not become ready. Start it: box start $box" >&2
+            echo "box: $box is not running, so it will not become ready. Start it: box start $box$at_remote" >&2
             return 4
           fi ;;
         "") down="" why="there is no box of that name any more" ;;
@@ -3557,7 +3557,7 @@ cp_remote_kind() {
   k="$(incus exec "$1" -- sh -c 'if [ -d "$1" ]; then echo d; else echo f; fi' _ "$3" </dev/null 2>/dev/null || true)"
   case "$k" in
     d|f) echo "$k" ;;
-    *) die "could not reach $2 to copy (is it running? see 'box info $2')" ;;
+    *) die "could not reach $2 to copy (is it running? see 'box info $2$at_remote')" ;;
   esac
 }
 
@@ -3689,7 +3689,7 @@ cmd_cp() {
   if [ "$hpath" = - ]; then
     # one remote FILE → stdout. A tree has no single byte stream.
     [ "$(cp_remote_kind "$inst" "$box" "$rsrc")" != d ] \
-      || usage_error "cp: $box:$rsrc is a directory — stdout carries one file; tar it in the box first (box exec $box -- tar -C … -cf - …)"
+      || usage_error "cp: $box:$rsrc is a directory — stdout carries one file; tar it in the box first (box exec $box$at_remote -- tar -C … -cf - …)"
     local otmp; otmp="$(mktemp -d "${TMPDIR:-/tmp}/box-cp-out.XXXXXXXX")" || die "no private temp dir for the pull"
     cp_land "" "$otmp/f" cp_tar_out "$rsrc" || { rm -rf -- "$otmp"; exit 1; }
     cat -- "$otmp/f" || { rm -rf -- "$otmp"; die "could not write to stdout"; }
@@ -3788,7 +3788,7 @@ snapshot_rm() {
   # CSV puts a label with a comma or a quote in it in quotes, and doubles its own.
   cell="$label"; case "$label" in *[,\"]*) cell="\"${label//\"/\"\"}\"" ;; esac
   if ! grep -qxF -e "$cell" <<<"$snaps"; then
-    [ "$force" -eq 1 ] || die "$box has no snapshot '$label' (see 'box info $box')"
+    [ "$force" -eq 1 ] || die "$box has no snapshot '$label' (see 'box info $box$at_remote')"
     echo "box: $box has no snapshot '$label', nothing to delete"
     return 0
   fi
@@ -3820,7 +3820,7 @@ cmd_rm() {
   [ "${#args[@]}" -eq 1 ] || usage_error "'box rm' takes one box, got '${args[1]}' too. usage: $(synopsis_of rm)"
   first="$(exact_list "$inst" n,volatile.uuid)" || die "could not read ${args[0]} from Incus, so nothing was removed"
   # An absence counts only for a box that was seen.
-  [ -n "$first" ] || die "no such box: ${args[0]} (see 'box list')"
+  [ -n "$first" ] || die "no such box: ${args[0]} (see 'box list$at_remote')"
   while ! err="$(incus delete -f "$inst" </dev/null 2>&1)"; do
     case "$err" in
       *"Instance is protected"*) end=0 ;;
@@ -4643,7 +4643,7 @@ cmd_expose() {
     local port="$a3"; [ -n "$port" ] || usage_error "usage: box expose $box --remove <port>"
     local dev; dev="$(exposure_dev "$port")"
     incus config device get "$inst" "$dev" listen >/dev/null 2>&1 \
-      || die "$box has no exposure on port $port (see 'box expose $box --list')"
+      || die "$box has no exposure on port $port (see 'box expose $box --list$at_remote')"
     incus config device remove "$inst" "$dev" >/dev/null \
       && echo "box: closed the door on port $port"
     # Remove the scoped ACL allow, if one was added. Best-effort: its absence
@@ -4672,11 +4672,11 @@ cmd_expose() {
 
   local ip rc=0; ip="$(box_net_ip "$inst")" || rc=$?
   [ "$rc" -ne 2 ] || die "the incus daemon is not answering — diagnose it: box doctor"
-  [ "$rc" -eq 0 ] || die "$box has no boxnet address yet — is it running? (box info $box)"
+  [ "$rc" -eq 0 ] || die "$box has no boxnet address yet — is it running? (box info $box$at_remote)"
 
   local dev; dev="$(exposure_dev "$port")"
   if incus config device get "$inst" "$dev" listen >/dev/null 2>&1; then
-    die "$box already exposes port $port (change or remove it: box expose $box --remove $port)"
+    die "$box already exposes port $port (change or remove it: box expose $box --remove $port$at_remote)"
   fi
 
   # The scoped ACL allow FIRST, so the door is open by the time the proxy uses
