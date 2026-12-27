@@ -5883,7 +5883,8 @@ case "$1" in
         read -r now rest < "$WSTATE/states" || now=""
         [ -z "$rest" ] || echo "$rest" > "$WSTATE/states"
         echo "$now" > "$WSTATE/now"; echo "$now" ;;
-  config) cat "$WSTATE/id" ;;
+  config) [ "$(grep -c '^config ' "$WSTATE/log")" -gt "${FAKE_ID_BLINKS:-0}" ] || exit 1
+          cat "$WSTATE/id" ;;
   start) [ -z "${FAKE_START_FAILS:-}" ] || { echo "Error: no" >&2; exit 1; }
          echo "${FAKE_AFTER_START:-RUNNING}" > "$WSTATE/states"; echo 0 > "$WSTATE/execs" ;;
   exec) n=$(( $(cat "$WSTATE/execs") + 1 )); echo "$n" > "$WSTATE/execs"
@@ -5949,6 +5950,11 @@ check "wait_agent: somebody else's box of that name is not started" 1 "It was le
 check "wait_agent: ...no start at all" 1 "0" starts_made
 check "wait_agent: nor when Incus names no id" 1 "It was left alone" taken ""
 check "wait_agent: ...no start at all" 1 "0" starts_made
+check "wait_agent: an Incus that does not say the id once is asked again" 0 "ANSWERED" waits "RUNNING" FAKE_ANSWERS=1 FAKE_ID_BLINKS=1
+check "wait_agent: ...within the same five minutes, here 3 seconds" 1 "Incus did not say within 5 minutes" \
+  waits "RUNNING" FAKE_ANSWERS=1 FAKE_ID_BLINKS=999 FAKE_MINUTES=3
+blink_start() { waits "STOPPED" FAKE_ANSWERS=1 FAKE_ID_BLINKS=1; }
+check "wait_agent: ...but nothing is started without that answer" 1 "It was left alone" blink_start
 taken_up() { THERE=b-2 waits "RUNNING" FAKE_ANSWERS=1 REMOTE=lab: NAME=lab:work FAKE_FILTER='lab:^work$'; }
 check "wait_agent: one that runs is not handed over" 1 "box info work --remote lab" taken_up
 rm -rf "$WDIR"

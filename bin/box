@@ -2131,10 +2131,10 @@ stays_down() {   # $1 = instance
 # start, to restart or to hand over. Asked again before each of these. Not known
 # on a host without a UUID source: nothing to compare then.
 made_id=""
-still_ours() {   # $1 = instance
+still_ours() {   # $1 = instance, $2 = anything: no answer is 1, and not the end
   local now
   [ -n "$made_id" ] || return 0
-  now="$(bounded 15 incus config get "$1" user.box.id </dev/null 2>/dev/null)" || now=""
+  now="$(bounded 15 incus config get "$1" user.box.id </dev/null 2>/dev/null)" || { [ -z "${2:-}" ] || return 1; now=""; }
   [ "$now" = "$made_id" ] \
     || die "box cannot see that '${1##*:}' is still the box this run made: another one may have its name now. It was left alone. Look at it: box info ${1##*:}$at_remote"
 }
@@ -2195,13 +2195,16 @@ seed_arrived() {   # $1 = an instance 'new' made, its agent answering
 # forensics: the VM's console says why, and the box is torn down by whoever
 # called us before anyone can read it.
 wait_agent() {
-  local n="$1" i end=$((SECONDS + 300))
+  local n="$1" i end=$((SECONDS + 300)) answered=""
   echo "box: waiting for instance agent..."
   for i in $(seq 1 150); do
     # The clock ends it too, because a call that hangs takes 15 seconds. It is
     # read only here, so everything called in this loop needs a limit of its own.
     [ "$SECONDS" -lt "$end" ] || break
-    if bounded 15 incus exec "$n" -- true </dev/null >/dev/null 2>&1; then still_ours "$n"; return; fi
+    if bounded 15 incus exec "$n" -- true </dev/null >/dev/null 2>&1; then
+      answered=1
+      if still_ours "$n" or-ask-again; then return; fi
+    fi
     # An instance that is no longer running will never answer, and sitting out
     # the remaining minutes buys nothing but a worse record: #266's two clones
     # each burned the full five before saying anything at all, and criterion 1
@@ -2218,6 +2221,7 @@ wait_agent() {
     fi
     sleep 2
   done
+  [ -z "$answered" ] || die "Incus did not say within 5 minutes whether '${n##*:}' is still the box this run made, so it was left as it is. Look at it: box info ${n##*:}$at_remote"
   agent_forensics "$n" "instance agent never came up after 5 minutes."
   die "agent unreachable (inspect live: incus console $n)"
 }
