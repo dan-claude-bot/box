@@ -691,6 +691,16 @@ consulted. An imported box can therefore never collide with the box it was
 exported from. Import also refuses a name any existing instance already holds.
 `--instance-only` exports the live state without the snapshots.
 
+**What an import trusts.** Before the first start, box checks what the file
+configures on the host's side, in the box and in each of its snapshots. Only
+what box writes itself and what Incus stamps may be there. A shared host folder,
+a `raw.lxc` key, a second network card or a profile that is not `box-profile` is
+refused by name, and the import is removed again. There is no override: take it
+off your own box before `box export`, and add it again after the import. What is
+_inside_ the box stays its maker's: programs, users, keys and whatever runs at
+boot. Import a stranger's file as you would run their program in a box, and give
+it no logins.
+
 **The file is a credential.** A box's disk carries everything inside it —
 agent logins, git PATs, SSH keys, shell history. Export scrubs nothing (a
 "scrubbed" disk image would be a lie) and shouts instead, every time. Store

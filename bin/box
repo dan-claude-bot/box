@@ -877,6 +877,19 @@ reads as a clone, and still names the box it was cloned from.
 A box that makes the trip more than once keeps both ends: the first import is
 pinned forever, the latest is refreshed each time, and a count says how many.
 
+Before the first start, box checks what the file configures on the host's side:
+settings, devices and snapshots. Only what box writes itself and what Incus
+stamps may be there: CPU, memory and disk size, --autostart, the doors of 'box
+expose', user.* keys. Anything else, such as a shared host folder, a raw.lxc key
+or a second NIC, is refused by name, and the import is removed again. There is
+no override: for a box of your own, take it off before 'box export' ('box incus
+<box> -- config unset {} <key>') and add it again after the import.
+
+What is INSIDE the box stays its maker's: programs, users, keys and whatever
+runs at boot. Import a file from a stranger as you would run their program in a
+box, and give it no logins. Its snapshots can hold doors of 'box expose', and
+those open again with 'box restore'.
+
 Auth state rides along by design — the artifact carries the box's whole disk,
 logins included. That is the point (log in once, keep the file), and the same
 trust boundary as cloning an authed snapshot.
@@ -897,7 +910,8 @@ here because the refusal is read off the ARTIFACT and not off your project:
 only the VM case has been measured, so a container artifact may well land
 where box declined to try. Priced honestly — if the project does refuse, you
 pay the whole transfer and then incus's error, which is the cost the refusal
-exists to save. Nothing else about the import changes.
+exists to save. Nothing else about the import changes: what the file configures
+is checked with --force too.
 
   box import work-20260718T120000Z.tar.gz
   box import work-20260718T120000Z.tar.gz --name work2
@@ -1858,6 +1872,13 @@ forensic_line() {   # $1 = path, $2 = what it is, $3 = its stderr file or ''
   fi
 }
 
+client_project() {
+  # INCUS_PROJECT overrides the client's project, and 'get-current' does not say so.
+  local proj="${INCUS_PROJECT:-}"
+  [ -n "$proj" ] || proj="$(bounded 15 incus project get-current </dev/null 2>/dev/null)" || proj=""
+  echo "${proj:-default}"
+}
+
 # THE FORENSIC BUNDLE (#266). A timeout that prints nothing is a timeout nobody
 # can diagnose. The 0.10.0 cut drill lost two snapshot-derived clones to the
 # wait below and both tails read "(last non-blank lines: none)" — which is not
@@ -1903,10 +1924,7 @@ forensic_line() {   # $1 = path, $2 = what it is, $3 = its stderr file or ''
 keep_qemu_logs() {   # $1 = instance, $2 = the bundle
   local n="$1" dir="$2" q proj run
   case "$n" in *:*) return 0 ;; esac
-  # INCUS_PROJECT overrides the client's project, and 'get-current' does not say so.
-  proj="${INCUS_PROJECT:-}"
-  [ -n "$proj" ] || proj="$(bounded 15 incus project get-current </dev/null 2>/dev/null)" || proj=""
-  proj="${proj:-default}"
+  proj="$(client_project)"
   for q in qemu.log qemu.early.log qemu.qmp.log; do
     bounded 15 incus query "/1.0/instances/$n/logs/$q?project=$proj" \
       </dev/null 2>/dev/null | strip_ansi >"$dir/$q" 2>/dev/null || true
@@ -3233,7 +3251,8 @@ cmd_list() {
 # One instance config key. 'incus config get' on an UNSET key prints empty and
 # exits 0 (audit B4) — so the '|| true' here covers the daemon refusing, not the
 # key being absent, and every caller below reads absence as an empty string.
-box_cfg() { incus config get "$1" "$2" 2>/dev/null || true; }
+# Cleaned, as an import brings the values of a file from somewhere else.
+box_cfg() { { incus config get "$1" "$2" 2>/dev/null || true; } | strip_ansi; }
 
 # The mint stamp (#103), read back for 'box info'. Every key is optional and so
 # is the whole block: a box minted before the stamp existed carries none of it
@@ -3978,6 +3997,88 @@ artifact_profile_names() {
   '
 }
 
+# What an instance carries that box did not write and Incus did not stamp: one
+# line for each, from the JSON of 'incus query'. A list of what is allowed, as a
+# list of what is bad would miss the next key that Incus gets. Snapshots count
+# too: they have settings, devices and profiles of their own, and 'box restore'
+# and 'box new --from' bring those back. Status 1: this is not an instance.
+#
+# 'incus query' prints one key or list element a line, one tab a level, sorted,
+# with every string escaped. So what a line is, is its depth and the keys above.
+foreign_config() {
+  LC_ALL=C awk '
+    function config_ok(k) {
+      return k ~ /^(user|image)\./ \
+        || k ~ /^(limits\.(cpu|memory)|boot\.autostart|security\.(nesting|secureboot)|cloud-init\.user-data)$/ \
+        || k ~ /^volatile\.(base_image|uuid|uuid\.generation|vsock_id|apply_template|apply_nvram|cloud-init\.instance-id|selinux\.context)$/ \
+        || k ~ /^volatile\.(last_state\.(power|ready|idmap|agent|agent\.once)|idmap\.(base|current|next))$/ \
+        || k ~ /^volatile\.vm\.(definition|boot_state|hotplug\.memory|needs_reset|rtc_adjustment|rtc_offset)$/ \
+        || k ~ /^volatile\.(eth0\.(host_name|hwaddr|name|last_state\.created)|root\.(apply_quota|io\.bus))$/
+    }
+    # The root disk, the NIC of box-profile with the address that box expose
+    # pins, and the doors of box expose: whole devices, not keys.
+    function device_ok(k, v) {
+      if (k == "root") return v ~ /^ path=\/ pool=[^ ]+( size=[0-9A-Za-z.]+)? type=disk$/
+      if (k == "eth0") return v ~ /^( ipv4\.address=[0-9.]+)? name=eth0 network=boxnet security\.port_isolation=true type=nic$/
+      if (k ~ /^expose-[0-9]+$/)
+        return v ~ /^ bind=host connect=tcp:0\.0\.0\.0:[0-9]+ listen=tcp:127\.0\.0\.1:[0-9]+ nat=true type=proxy$/
+      return 0
+    }
+    {
+      match($0, /^\t*/); d = RLENGTH; s = substr($0, d + 1); sub(/,$/, "", s)
+      if (s == "{") { if (d == 2 && at[1] == "snapshots") snap++; next }
+      if (s !~ /^"/) next
+      if (match(s, /^"([^"\\]|\\.)*": /)) {
+        k = substr(s, 2, RLENGTH - 4); v = substr(s, RLENGTH + 1); at[d] = k
+      } else { k = s; v = "" }
+      gsub(/^"|"$/, "", k); gsub(/^"|"$/, "", v)
+      if (d == 1 && k == "config") seen = 1
+      in_snap = (at[1] == "snapshots"); n = in_snap ? snap : 0
+      if (in_snap) d -= 2
+      part = in_snap ? at[3] : at[1]
+      if (d == 1 && in_snap && k == "name") name[n] = v
+      if (d == 2 && part == "config" && !config_ok(k)) { of[++m] = n; text[m] = "config " k }
+      if (d == 2 && part == "profiles" && in_snap && k != "box-profile") { of[++m] = n; text[m] = "profile " k }
+      if (d == 2 && part == "devices") { dev[++q] = k; dev_of[q] = n }
+      if (d == 3 && part == "devices") props[q] = props[q] " " k "=" v
+    }
+    END {
+      if (!seen) exit 1
+      for (i = 1; i <= q; i++) if (!device_ok(dev[i], props[i])) { of[++m] = dev_of[i]; text[m] = "device " dev[i] ":" props[i] }
+      for (i = 1; i <= m; i++) print (of[i] ? "snapshot " name[of[i]] ": " : "") text[i]
+    }' | strip_ansi
+}
+
+# Run between 'incus import' and everything that could start the instance. It
+# reads what Incus made, not the file's index.yaml: Incus takes the settings from
+# a second list inside the box's own directory, and the two can differ.
+refuse_foreign_config() {   # $1 = instance, $2 = the volatile.uuid that the file names
+  local t="$1" json found now left="It is still here, stopped, but may be set to start with this host"
+  if ! json="$(bounded 60 incus query "/1.0/instances/$t?recursion=1&project=$(client_project)" </dev/null)" \
+     || ! found="$(foreign_config <<<"$json")"; then
+    die "could not read what '$t' brought along, so it was not started. $left. Remove it: incus delete $t"
+  fi
+  [ -n "$found" ] || return 0
+  {
+    echo "box: this file configures more than box does, and it could reach this host:"
+    printf '  %s\n' "${found//$'\n'/$'\n  '}"
+    echo "box: if the box is your own, take these off it, delete the snapshots named, and export it again."
+  } >&2
+  # Incus 7 deletes a disk marked 'dependent' along with its instance, and the
+  # file may have named one of this host's.
+  if [[ "$found" == *" dependent="* ]]; then
+    die "refused, and not started. $left. Deleting it also deletes the volumes of its 'dependent' disks: look whose they are first (incus config show $t)"
+  fi
+  # Only what this run made: no --force, so nothing that runs, and Incus kept the file's uuid.
+  now="$(bounded 60 incus config get "$t" volatile.uuid </dev/null 2>/dev/null)" || now=""
+  if [ -z "$2" ] || [ "$now" != "$2" ]; then
+    die "refused, and not started. box cannot tell whether '$t' is what it imported, so it was not removed. $left. Look at it: incus config show $t"
+  fi
+  bounded 600 incus delete "$t" </dev/null >/dev/null \
+    || die "refused, and not started, but it could not be removed. $left. Remove it: incus delete $t"
+  die "refused, and '$t' was removed again. The file is untouched"
+}
+
 # The way back in. Everything 'incus import' restores is the ARTIFACT's truth
 # (disk, config, devices, snapshots); everything box then re-stamps is THIS
 # host's truth (the boundary tag, the placement contract, a fresh machine
@@ -4112,6 +4213,7 @@ cmd_import() {
   local ipool; ipool="$(box_grant_pool)"
   local istore=(); [ -z "$ipool" ] || istore=(--storage "$ipool")
   if [ -n "$name" ]; then incus import "${istore[@]}" "$file" "$name"; else incus import "${istore[@]}" "$file"; fi
+  refuse_foreign_config "$target" "$(awk '$1 == "volatile.uuid:" { print $2; exit }' <<<"$index")"
   # Re-stamp the boundary tag. user.* keys ride inside the artifact, so a box
   # export brings its template/user stamps back on its own, and a legacy
   # user.claudebox=1 stays honored as it is everywhere else. Only an instance

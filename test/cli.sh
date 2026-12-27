@@ -4736,7 +4736,7 @@ rm -rf "$IDQUICK"
 # Read off the source, so that a new call cannot come in without a limit: what is
 # left is the check for the name, the copy, the import and the wait for cloud-init.
 unlimited() {
-  awk '/^(exact_list|still_ours|start_again|seed_arrived|wait_agent|reset_identity|template_identity|identity_took|storage_driver|snapshot_mark|narrate_resources|keep_qemu_logs|agent_forensics|cmd_new|cmd_import)\(\) \{/ { on = 1 }
+  awk '/^(exact_list|still_ours|start_again|seed_arrived|wait_agent|reset_identity|template_identity|identity_took|storage_driver|refuse_foreign_config|snapshot_mark|narrate_resources|keep_qemu_logs|agent_forensics|cmd_new|cmd_import)\(\) \{/ { on = 1 }
        /^\}/ { on = 0 }
        on && !/^ *#/ && !/(echo|die|agent_forensics) .*incus/ && /(^|[ (])incus [a-z]/ && !/bounded [^ ]+ incus / { sub(/^ +/, ""); print }' "$BOX"
 }
@@ -5350,6 +5350,7 @@ forensics() {   # forensics <instance> [bundle-root] — agent_forensics, out of
     eval "$(awk "/^bounded\(\) \{/,/^\}/" "$1")"
     eval "$(awk "/^strip_ansi\(\) \{/,/^\}/" "$1")"
     eval "$(awk "/^forensic_line\(\) \{/,/^\}/" "$1")"
+    eval "$(awk "/^client_project\(\) \{/,/^\}/" "$1")"
     eval "$(awk "/^keep_qemu_logs\(\) \{/,/^\}/" "$1")"
     eval "$(awk "/^agent_forensics\(\) \{/,/^\}/" "$1")"
     agent_forensics "$2" "the finding this bundle was opened for."
@@ -6004,10 +6005,14 @@ case "$*" in
     if [ -n "${FAKE_TAKEN:-}" ] && [ "$(grep -c 'config get .* user.box.id' "$FAKE_INCUS_LOG")" -ge "$FAKE_TAKEN" ]; then
       echo 11111111-2222-4333-8444-555555555555
     else grep -o 'user\.box\.id=[0-9a-f-]*' "$FAKE_INCUS_LOG" | tail -n1 | cut -d= -f2; fi ;;
+  "config get "*" volatile.uuid") echo "${FAKE_UUID-8f4a1c22-0000-4000-8000-000000000000}" ;;
   "config get "*)
     [ -n "${FAKE_CFG:-}" ] || exit 0
     key="$*"; key="${key##* }"
     awk -v k="$key" '$1 == k { $1 = ""; sub(/^ /, ""); print }' "$FAKE_CFG" ;;
+  # What Incus made of the file, in the client's own layout.
+  "query /1.0/instances/"*) cat "${FAKE_INSTANCE:-$PLAIN_INSTANCE}" ;;
+  "delete "*) [ -z "${FAKE_DELETE_FAILS:-}" ] || { echo "Error: Instance has delete protection enabled" >&2; exit 1; } ;;
   # The profile list the artifact rode in with. Default: already on the
   # contract, so no re-home. FAKE_ART_PROFILES drives the artifacts that are
   # not — which is how a pre-rename export is tested without new code (#229).
@@ -6026,6 +6031,47 @@ esac
 exit 0
 SHIM
 chmod +x "$ISHIM/incus"
+# instance_json <container|virtual-machine> <python that changes i, s1 or s2>: an
+# instance as 'incus query' prints it, with all that box and Incus put on one, and
+# two snapshots like it. The layout is that of the real clients 6.0.4 and 7.0.2.
+instance_json() {
+  python3 -I - "$@" <<'PY'
+import copy, json, sys
+kind, change = sys.argv[1:]
+uuid = "8f4a1c22-0000-4000-8000-000000000000"
+ids = json.dumps([{"Isuid": True, "Isgid": True, "Hostid": 1000000, "Nsid": 0, "Maprange": 1000000000}])
+config = {
+    "user.box": "1", "user.box.id": uuid, 'user.note "x": {': "a\nraw.lxc: b", "image.os": "Debian",
+    "limits.cpu": "4", "limits.memory": "8GiB", "boot.autostart": "true",
+    "cloud-init.user-data": '#cloud-config\n\t"raw.lxc": "x",\n',
+    "volatile.base_image": "ab", "volatile.uuid": uuid, "volatile.uuid.generation": uuid,
+    "volatile.cloud-init.instance-id": uuid, "volatile.last_state.power": "STOPPED", "volatile.last_state.ready": "false",
+    "volatile.apply_template": "copy", "volatile.eth0.hwaddr": "10:66:6a:00:00:01", "volatile.eth0.host_name": "veth1",
+}
+config.update({
+    "security.nesting": "true", "volatile.idmap.base": "0", "volatile.idmap.current": ids, "volatile.idmap.next": ids,
+    "volatile.last_state.idmap": "[]", "volatile.eth0.name": "eth0", "volatile.eth0.last_state.created": "false",
+} if kind == "container" else {
+    "security.secureboot": "false", "volatile.vsock_id": "77", "volatile.apply_nvram": "true", "volatile.vm.definition": "pc-q35-9.0",
+    "volatile.vm.needs_reset": "true", "volatile.vm.rtc_offset": "0", "volatile.vm.rtc_adjustment": "0", "volatile.root.io.bus": "virtio-scsi",
+    "volatile.last_state.agent": "started", "volatile.vm.boot_state": "{}",
+})
+door = {"type": "proxy", "bind": "host", "nat": "true", "listen": "tcp:127.0.0.1:3000", "connect": "tcp:0.0.0.0:3000"}
+nic = {"type": "nic", "network": "boxnet", "name": "eth0", "security.port_isolation": "true"}
+devices = {"root": {"type": "disk", "path": "/", "pool": "default", "size": "20GiB"},
+           "eth0": dict(nic, **{"ipv4.address": "10.88.0.7"}), "expose-3000": door}
+s1, s2 = ({"name": n, "config": dict(config), "devices": copy.deepcopy(devices), "profiles": ["box-profile"],
+           "expanded_config": {"raw.lxc": "of a profile"}, "stateful": False, "size": 0} for n in ("pristine", "authed"))
+i = {"architecture": "x86_64", "backups": None, "config": config, "devices": devices, "ephemeral": False,
+     "expanded_config": {"raw.lxc": "of a profile"}, "expanded_devices": {"x": {"type": "disk", "source": "/"}},
+     "name": "work", "profiles": ["box-profile"], "snapshots": [s1, s2],
+     "state": {"disk": None, "network": {"lo": {"config": {"raw.lxc": "no"}}}}, "status": "Stopped", "type": kind}
+exec(change)
+print(json.dumps(i, indent="\t", sort_keys=True, ensure_ascii=False))
+PY
+}
+export PLAIN_INSTANCE="$IWORK/plain.json"
+instance_json container "" > "$PLAIN_INSTANCE"
 
 # One realistic index writer drives both the #241 profile boundary and the
 # #160 restricted-tier reader. Incus marshals the instance beneath config;
@@ -6714,6 +6760,68 @@ check "import: ...is not mislabeled as the box-net boundary" 1 "" \
 check "import: an artifact already on the contract is not re-homed" 1 "" \
   grep -qF 'profile assign' "$ILOG"
 
+# --- what the file configures on the host's side ----------------------------
+# Judged on what Incus made, before the first start. The file's own list is
+# plain in all of these: Incus takes the settings from another one.
+CLOG="$IWORK/foreign.log"
+carries() {   # carries <python that changes the instance> [container|virtual-machine]
+  instance_json "${2:-container}" "$1" > "$IWORK/instance.json"
+  FAKE_INSTANCE="$IWORK/instance.json" importbox "$CLOG" ""
+}
+calls() { grep -cE "^incus ($1) " "$CLOG" || true; }
+check "import: a container with all that box and Incus write comes in" 0 "imported work" carries ""
+check "import: ...and a VM" 0 "imported work" carries "" virtual-machine
+check "import: ...one without snapshots or devices of its own" 0 "imported work" carries "i['snapshots'] = None; i['devices'] = {}"
+check "import: ...one whose last door was closed again" 0 "imported work" \
+  carries "del devices['eth0']['ipv4.address'], devices['expose-3000'], devices['root']['size']"
+check "import: a setting that box does not write is refused by name" 1 "  config raw.lxc" \
+  carries "config['raw.lxc'] = 'lxc.hook.pre-start=/x'; config['security.privileged'] = 'true'"
+check "import: ...all of them" 0 "  config security.privileged" cat "$CLOG.out"
+check "import: ...it was not started, nor changed" 0 "0" calls "start|config set|profile assign"
+check "import: ...and is removed again, without force" 0 "" grep -qx 'incus delete work ' "$CLOG"
+check "import: a volatile key that Incus does not stamp on a box is refused" 1 "config volatile.container.oci" \
+  carries "config['volatile.container.oci'] = 'true'"
+check "import: a host folder is refused, with what it is" 1 "device data: path=/host source=/ type=disk" \
+  carries "devices['data'] = {'type': 'disk', 'source': '/', 'path': '/host'}"
+check "import: ...also under the name of a door" 1 "device expose-1: path=/host source=/ type=disk" \
+  carries "devices['expose-1'] = {'type': 'disk', 'source': '/', 'path': '/host'}"
+check "import: ...or as the root disk" 1 "device root: " carries "devices['root']['source'] = '/'"
+check "import: a door to a socket of the host is refused" 1 "device expose-3000: " \
+  carries "door['connect'] = 'unix:/var/lib/incus/unix.socket'"
+check "import: ...so is one that opens on every address" 1 "device expose-3000: " carries "door['listen'] = 'tcp:0.0.0.0:3000'"
+check "import: an eth0 without port isolation is refused" 1 "device eth0: " carries "del devices['eth0']['security.port_isolation']"
+check "import: ...so is a second NIC" 1 "device eth1: " carries "devices['eth1'] = nic"
+check "import: a setting in a snapshot is refused, and which" 1 "snapshot authed: config raw.qemu" \
+  carries "s2['config']['raw.qemu'] = '-x'" virtual-machine
+check "import: ...so is a device there" 1 "snapshot pristine: device data: " carries "s1['devices']['data'] = {'type': 'disk', 'source': '/'}"
+check "import: ...and a profile that is not box's" 1 "snapshot authed: profile default" carries "s2['profiles'] = ['box-profile', 'default']"
+check "import: ...one that is ours is no reason" 1 "" grep -q 'profile box-profile' "$CLOG.out"
+check "import: control characters in a name are not printed" 1 "config oci.31mx" carries "config['oci.\x9b31mx'] = '1'"
+# shellcheck disable=SC2016  # $1 expands in the child shell
+check "import: ...no byte of them" 1 "" bash -c 'LC_ALL=C grep -v "—" "$1" | LC_ALL=C grep -q "[^[:print:]]"' _ "$CLOG.out"
+# Only what this run made is removed, and only when that costs nobody a disk.
+other_uuid() { FAKE_UUID=11111111-2222-4333-8444-555555555555 carries "config['raw.lxc'] = 'x'"; }
+check "import: a refused instance that is not the file's is left alone" 1 "cannot tell whether 'work' is what it imported" other_uuid
+check "import: ...no delete" 0 "0" calls delete
+no_uuid() { FAKE_UUID="" carries "config['raw.lxc'] = 'x'"; }
+check "import: ...nor when Incus names no uuid" 1 "cannot tell" no_uuid
+check "import: a disk that goes with its instance is not deleted" 1 "'dependent' disks" \
+  carries "devices['d'] = {'type': 'disk', 'pool': 'default', 'source': 'mine', 'path': '/d', 'dependent': 'true'}"
+check "import: ...no delete" 0 "0" calls delete
+undeletable() { FAKE_DELETE_FAILS=1 carries "config['security.protection.delete'] = 'true'"; }
+check "import: one that cannot be removed is said to be there" 1 "Remove it: incus delete work" undeletable
+printf '{}\n' > "$IWORK/none.json"
+unreadable() { FAKE_INSTANCE="$1" importbox "$CLOG" ""; }
+check "import: what cannot be read is not started" 1 "so it was not started" unreadable "$IWORK/none.json"
+check "import: ...nor when Incus gives no answer" 1 "so it was not started" unreadable "$IWORK/missing.json"
+check "import: ...no start at all" 0 "0" calls start
+forced() { instance_json container "config['raw.lxc'] = 'x'" > "$IWORK/instance.json"
+           FAKE_INSTANCE="$IWORK/instance.json" importbox "$CLOG" "" box-profile box-profile 1 --force; }
+check "import: --force does not skip this" 1 "config raw.lxc" forced
+escapes() { printf 'user.box.origin mint\033]0;x\007\n' > "$IWORK/esc.cfg"; box_cfg_of "$IWORK/esc.cfg"; }
+box_cfg_of() { (eval "$(sed -n '/^strip_ansi()/,/^}/p;/^box_cfg()/p' "$BOX")"; FAKE_INCUS_LOG=/dev/null FAKE_CFG="$1" PATH="$ISHIM:$PATH" box_cfg work user.box.origin | od -An -c); }
+# shellcheck disable=SC2016  # $1 expands in the child shell
+check "info: a value from a file is shown without control characters" 1 "" bash -c 'grep -q "033" <<<"$1"' _ "$(escapes)"
 rm -rf "$ISHIM" "$IWORK"
 
 rm -rf "$MSHIM" "$MWORK"
