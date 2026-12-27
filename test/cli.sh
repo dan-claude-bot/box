@@ -3354,6 +3354,10 @@ for i in {1..60}; do ln -s "/etc/$(printf '%04000d' "$i" | sed 's/.\{100\}/&\//g
 check "cp --as: many symlinks pointing outside are refused like one" 1 "points outside the copied tree" \
   acp work:links linksout
 check "cp --as: ...and nothing reached the destination" 1 "" test -e "$AC/host/linksout"
+check "cp --as: a big folder that the service refuses is its refusal, not tar's (#318)" 2 "'~name' paths are not expanded" \
+  acp "$AC/root/root/files" "work:~x/y"
+echo s > "$AC/host/secret"; chmod 000 "$AC/host/secret"
+check "cp --as: a host file that cannot be read is exit 1, and named (#318)" 1 "box: could not read secret" acp secret work:
 check "cp --as: a folder with 5000 files arrives" 0 "copied work:files" acp work:files filesout
 check "cp --as: ...whole" 0 "5000" bash -c "ls '$AC/host/filesout' | wc -l"
 
@@ -3375,6 +3379,9 @@ sent = {
     "through": top + [("e/l", L, "../../..", 0o777), ("e/l/landed", F, "", 0o644)],
     "hardlink": top + [("e/h", tarfile.LNKTYPE, "../../notes.md", 0o644)],
     "renamed": [(".bashrc", F, "", 0o644)],
+    "toplink": [("notes.md", L, ".bashrc", 0o777)],
+    "accent": [("informe-ñ.txt", F, "", 0o644)],
+    "closed": [("e", D, "", 0o500), ("e/f", F, "", 0o644)],
     "readonly": [("e", D, "", 0o755), ("e/d", D, "", 0o500), ("e/d/f", F, "", 0o400), ("e/l", L, "/etc", 0o777)],
 }
 with tarfile.open(out, "w") as t:
@@ -3402,6 +3409,15 @@ check "cp --as: a file sent through an earlier link is refused" 1 "could not unp
 check "cp --as: a hard link to a file outside is refused"       1 "could not unpack" evilcp hardlink work:e out1
 check "cp --as: a name nobody asked for does not land in a directory" 1 "it holds .bashrc, not notes.md" \
   evilcp renamed work:notes.md .
+check "cp --as: a symlink as the entry itself is refused in a directory" 1 "notes.md is a symlink in the box" \
+  evilcp toplink work:notes.md .
+check "cp --as: ...and under a new name" 1 "notes.md is a symlink in the box" evilcp toplink work:notes.md out1
+check "cp --as: ...the member's own notes.md is untouched" 0 "hello" cat "$AC/host/notes.md"
+accentcp() { LC_ALL=C evilcp accent work:informe-ñ.txt .; }
+check "cp --as: a name with an ñ arrives in LC_ALL=C" 0 "copied" accentcp
+check "cp --as: ...under that name" 0 "" test -f "$AC/host/informe-ñ.txt"
+check "cp --as: a read-only directory arrives" 0 "copied" evilcp closed work:e closed
+check "cp --as: ...whole, and still read-only" 0 "[500]" stat -c '[%a]' "$AC/host/closed" "$AC/host/closed/f"
 check "cp --as: a refused read-only tree is cleaned up too"     1 "points outside" evilcp readonly work:e out1
 check "cp --as: ...nothing of all these landed" 1 "" \
   bash -c "ls -A '$AC/host' | grep -E '^(out1|landed|\.bashrc|\.box-cp)'"
@@ -3690,6 +3706,8 @@ for c in "rm work --force" "info work" "snapshot rm work authed --force" "down w
   check "an Incus that does not answer is not a missing box: box $c (#307)" 1 "the incus daemon is not answering" \
     env PATH="$RDIR/down:$PATH" "$BOX" $c
 done
+check "...and Incus's own line is in the message, as for a mistyped --remote (#307)" 1 "not answering (Error: no daemon) — diagnose it" \
+  env PATH="$RDIR/down:$PATH" "$BOX" info work --remote nope
 check "...and with a --remote it is that remote that is asked (#307)" 1 "no such box: work" \
   env PATH="$RDIR/down/lab:$PATH" "$BOX" info work --remote lab
 for c in "rm lab:work --force" "snapshot rm lab:work x" "wait-ready lab:work" "info lab:work --json"; do
@@ -3796,11 +3814,13 @@ wr_stopped() {   # wr_stopped <signal> [VAR=val ...] -- [flags]
   local sig="$1" p i n=0 rc=0 t; shift
   local e=(); while [ "$1" != -- ]; do e+=("$1"); shift; done; shift
   : > "$WRDIR/log"; : > "$WRDIR/log.pids"
+  # The caller reads box's stderr to its end: a call left behind must not hold it.
+  rm -f "$WRDIR/err"; mkfifo "$WRDIR/err"; cat "$WRDIR/err" >/dev/null & local reader=$!
   # A script's background job ignores INT, which a job in a terminal does not.
   setsid env --default-signal=INT PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" "${e[@]+"${e[@]}"}" \
-    "$WRDIR/box" wait-ready work --timeout 25 "$@" </dev/null >/dev/null 2>&1 & p=$!
+    "$WRDIR/box" wait-ready work --timeout 25 "$@" </dev/null >/dev/null 2>"$WRDIR/err" & p=$!
   for i in {1..100}; do [ ! -s "$WRDIR/log.pids" ] || break; /bin/sleep 0.1; done
-  t=$SECONDS; kill -s "$sig" -- "${WR_ALONE--}$p"; wait "$p" || rc=$?
+  t=$SECONDS; kill -s "$sig" -- "${WR_ALONE--}$p"; wait "$p" || rc=$?; wait "$reader"
   [ $((SECONDS - t)) -lt 10 ] || echo "box took $((SECONDS - t)) seconds"
   for i in {1..50}; do   # the call has a moment to go
     n=0; while read -r p; do if kill -0 "$p" 2>/dev/null; then n=$((n + 1)); fi; done < "$WRDIR/log.pids"
@@ -3811,8 +3831,11 @@ wr_stopped() {   # wr_stopped <signal> [VAR=val ...] -- [flags]
 check "wait-ready: ^C ends it and its call to the guest (#310)" 0 "asked 1, exit 130, left 0" wr_stopped INT FAKE_AGENT_HANGS=1 --
 check "wait-ready: ...so does the caller's TERM (#310)" 0 "asked 1, exit 143, left 0" wr_stopped TERM FAKE_AGENT_HANGS=1 --
 check "wait-ready: ...and a terminal that closes (#310)" 0 "asked 1, exit 129, left 0" wr_stopped HUP FAKE_AGENT_HANGS=1 --
-wr_alone() { WR_ALONE="" wr_stopped TERM FAKE_AGENT_HANGS=1 --; }
-check "wait-ready: TERM to box alone ends it as fast (#310)" 0 "exit 143" wr_alone
+wr_alone() {   # and the caller, who reads stderr to its end, is free as fast
+  local o; o="$(WR_ALONE="" wr_stopped TERM "$@")"; echo "$o"; [[ "$o" != *"box took"* ]]
+}
+check "wait-ready: TERM to box alone ends it as fast (#310)" 0 "exit 143" wr_alone FAKE_AGENT_HANGS=1 --
+check "wait-ready --booted: ...and there too (#310)" 0 "exit 143" wr_alone FAKE_SYSTEM=MUTE -- --booted
 check "wait-ready --booted: ^C ends the call that waits for the boot (#310)" 0 "asked 1, exit 130, left 0" \
   wr_stopped INT FAKE_SYSTEM=MUTE -- --booted
 check "wait-ready --booted: ...so does TERM (#310)" 0 "asked 1, exit 143, left 0" wr_stopped TERM FAKE_SYSTEM=MUTE -- --booted
@@ -3825,7 +3848,7 @@ check "wait-ready: ...so is one that hangs on the state (#310)" 3 "within 2 seco
   wr_bounded FAKE_AGENT_AFTER=99999 FAKE_STATE=HANG
 check "wait-ready: an Incus that fails is named at the end, with its last line (#310)" 3 "(Incus did not answer: Error: no [1mdaemon)" \
   wr_bounded FAKE_AGENT_AFTER=99999 FAKE_STATE=DEAD
-check "wait-ready: ...and a box that is gone (#310)" 3 "(there is no box of that name any more)" \
+check "wait-ready: a box that is deleted meanwhile is exit 1, as at the start (#310)" 1 "there is no box called work any more" \
   wr_bounded FAKE_AGENT_AFTER=99999 FAKE_STATE=GONE
 check "wait-ready: TERM ends the call for the state too (#310)" 0 "asked 1, exit 143, left 0" \
   wr_stopped TERM FAKE_AGENT_AFTER=99999 FAKE_STATE=HANG --
@@ -3871,8 +3894,10 @@ case "$*" in
   "config get --expanded "*" user.box")
     [ "$(grep -c 'user.box$' "$PXDIR/log")" -gt "${FAKE_TAG_BLINKS:-0}" ] || exit 1
     echo 1 ;;
-  "network get boxnet ipv4.address") echo 10.1.2.1/24 ;;
-  "config device get work expose-3000 listen") [ -n "${FAKE_DOOR:-}" ] ;;
+  "network get boxnet ipv4.address") [ -z "${FAKE_NET_FAILS:-}" ] || exit 1; echo 10.1.2.1/24 ;;
+  "config device get work"*" expose-3000 listen") [ -n "${FAKE_DOOR:-}" ] ;;
+  "config device remove "*) [ -z "${FAKE_STAYS:-}" ] || { echo "Error: device is busy" >&2; exit 1; } ;;
+  "network acl rule remove "*) [ -z "${FAKE_RULE:-}" ] || { echo "Error: $FAKE_RULE" >&2; exit 1; } ;;
   "config device get "*) exit 1 ;;
   "list user."*) [[ "$*" != *user.box=1* ]] || printf 'work,STOPPED,CONTAINER,0\nwork2,RUNNING,CONTAINER,0\n' ;;
   "list "*)
@@ -3899,6 +3924,16 @@ check "a box whose tag could not be read once is asked for again (#307)" 0 "STAT
 px_close() { FAKE_DOOR=1 px expose work --remove 3000; }
 check "expose --remove: the door is closed (#309)" 0 "closed the door on port 3000" px_close
 check "expose --remove: ...and the other box's rule stays (#309)" 1 "" grep -q "acl rule remove" "$PXDIR/log"
+px_rule() { FAKE_DOOR=1 FAKE_RULE="$1" px expose work2 --remove 3000; }
+px_unpinned() { grep -qxF "config device unset work2 eth0 ipv4.address" "$PXDIR/log"; }
+check "expose --remove: a rule that is gone already is no error (#309)" 0 "closed the door on port 3000" px_rule "No matching rule(s) found"
+check "expose --remove: ...and the address is unpinned (#309)" 0 "" px_unpinned
+check "expose --remove: a rule that could not be removed is said (#309)" 1 "is still in the ACL box-isolate: Error: no daemon" px_rule "no daemon"
+check "expose --remove: ...and the address is unpinned too (#309)" 0 "" px_unpinned
+px_stays() { FAKE_DOOR=1 FAKE_STAYS=1 px expose work2 --remove 3000; }
+check "expose --remove: a door that could not be closed is an error (#309)" 1 "device is busy" px_stays
+px_nonet() { FAKE_NET_FAILS=1 px expose work2 3000; }
+check "expose: a network that cannot be read is Incus not answering (#309)" 1 "the incus daemon is not answering" px_nonet
 check "checkup --remote: the type is read on that remote (#309)" 0 "" px checkup work --remote lab
 px_hung() { PATH="$PXDIR/quick:$PATH" FAKE_LIST_HANGS=1 px rm work --force; }
 check "rm: a list that hangs is ended, and nothing is removed (#307)" 1 "could not read work from Incus" px_hung
@@ -3934,7 +3969,7 @@ case "$*" in
   "config get --expanded work user.box"|"config get --expanded rm user.box") echo 1 ;;
   "snapshot list work --format csv --columns n")
     [ -z "${FAKE_LIST_DEAD:-}" ] || { echo "Error: no daemon" >&2; exit 1; }
-    printf 'pristine\nauthed\nauthed-2\n"a,b"\n"say""hi"""\n' ;;
+    printf 'pristine\nauthed\nauthed-2\n"a,b"\n"say""hi"""\n" x"\n' ;;
 esac
 SHIM
 chmod +x "$SDIR/incus"
@@ -3948,6 +3983,7 @@ check "snapshot rm --force: ...and a success with --force (#308)" 0 "nothing to 
 check "snapshot rm --force: ...with no call to delete (#308)" 1 "" snap_deleted
 check "snapshot rm: a label that the list puts in quotes is found (#308)" 0 "deleted snapshot a,b of work" snap rm work a,b
 check "snapshot rm: ...and one with quotes of its own (#308)" 0 'deleted snapshot say"hi" of work' snap rm work 'say"hi"'
+check "snapshot rm --force: ...and one that begins with a space (#308)" 0 'deleted snapshot  x of work' snap rm work " x" --force
 check "snapshot rm: 'pristine' needs --force (#308)" 2 "without --force" snap rm work pristine
 check "snapshot rm: ...and stayed (#308)" 1 "" snap_deleted
 check "snapshot rm --force: 'pristine' goes (#308)" 0 "deleted snapshot pristine" snap rm work pristine --force
@@ -4236,6 +4272,9 @@ case "$*" in
     [ -z "${FAKE_ID_HANGS:-}" ] || /bin/sleep 6
     [ -n "${FAKE_IDSTATE:-}" ] && [ -z "${FAKE_OLD_ID:-}" ] && [[ "$*" == *" _ $(cat "$FAKE_IDSTATE") /run/"* ]] ;
     exit ;;
+  "config device list "*)
+    [ -z "${FAKE_DEVICES_DEAD:-}" ] || { echo "Error: no devices today" >&2; exit 1; }
+    printf '%s\n' "${FAKE_DEVICES-}" ;;
   "config device get "*) printf '%s\n' "${FAKE_ROOT_SIZE-}" ;;
   "config show "*)       printf '%s\n' "${FAKE_SHOW-}"; exit "${FAKE_SHOW_RC:-0}" ;;
   *"--columns nstS") printf '%s\n' "${FAKE_ROW-}" ;;
@@ -4744,6 +4783,27 @@ unlimited_count() { unlimited | wc -l; }
 limits_missing() { unlimited | grep -vE '^(incus copy |if incus config show |if \[ -n .*incus import |if ! incus exec .*cloud-init status --wait)'; }
 check "new, import: every other call on the way to the handover has a limit (#307)" 1 "" limits_missing
 check "new, import: ...and those four are the ones the source has (#307)" 0 "4" unlimited_count
+# The doors of 'box expose' stay with the source (#311).
+DOORLOG="$MWORK/doors.log"
+doors() { FAKE_DEVICES="$1" mintbox "$DOORLOG" new --name w2 --from work/authed "${@:2}"; }
+before_start() {   # before_start <log> <the call, whole>
+  awk -v c="incus $2 " '$0 == c { c_at = NR } /^incus start / && !s { s = NR } END { exit !(c_at && s && c_at < s) }' "$1"
+}
+check "clone: its source's doors are not taken along, and named (#311)" 0 "box: not taken along: expose-3000 expose-80" \
+  doors $'expose-3000\neth0\ndata\nroot\nexpose-80'
+check "clone: ...they go before the first start, other devices stay (#311)" 0 "" \
+  before_start "$DOORLOG" "config device remove w2 -- expose-3000 expose-80"
+check "clone: ...and the fixed address with them (#311)" 0 "" \
+  before_start "$DOORLOG" "config device unset w2 eth0 ipv4.address"
+check "clone: the address of a door closed since goes too (#311)" 0 "cloned" doors $'eth0\nroot'
+check "clone: ...before the start (#311)" 0 "" before_start "$DOORLOG" "config device unset w2 eth0 ipv4.address"
+check "clone: without doors nothing is changed (#311)" 0 "cloned" doors ""
+check "clone: ...no device is touched (#311)" 1 "" grep -E 'config device (remove|unset)' "$DOORLOG"
+check "clone --remote: the doors go on that remote (#311)" 0 "not taken along: expose-3000" doors expose-3000 --remote lab
+check "clone: ...that one (#311)" 0 "" before_start "$DOORLOG" "config device remove lab:w2 -- expose-3000"
+doors_dead() { FAKE_DEVICES_DEAD=1 doors ""; }
+check "clone: devices that cannot be read end it (#311)" 1 "Error: no devices today" doors_dead
+check "clone: ...before the start (#311)" 1 "" grep '^incus start' "$DOORLOG"
 check "clone: says how to wait for cloud-init, which runs again (#311)" 0 "box wait-ready w2 --booted" idclone
 # A box that needed the extra start, driven to the end (#307). Incus reads
 # STOPPED until that start; then box's own look into the guest runs for real,
@@ -4804,7 +4864,7 @@ check "mint --remote: ...and the one to remove it then" 1 "box rm w5 --remote la
 # --remote, and a usage line is not a command to copy.
 # shellcheck disable=SC2016  # the $-words are bin/box's
 hints_without_remote() {
-  grep -nE "(echo|die|usage_error) .*box ([a-z-]+ )+(--from )?[$](box|name|2|[{](args|1))" "$BOX" | grep -vF -e '$at_remote' -e '"usage: '
+  grep -nE "(echo|die|usage_error) .*box ([a-z-]+ )+(--from )?[$](box|name|2|[{](args|1))|see 'box list'" "$BOX" | grep -vF -e '$at_remote' -e '"usage: '
 }
 check "every hint that names a box names its remote" 1 "" hints_without_remote
 check "clone: one that has its own seed after the extra start is handed over (#307)" 0 "cloned" lost 2 w5 --from work/authed
@@ -5995,11 +6055,15 @@ case "$*" in
            exit 1 ;;
       esac
     done ;;
+  "config device list "*)
+    [ -z "${FAKE_DEVICES_DEAD:-}" ] || { echo "Error: no devices today" >&2; exit 1; }
+    printf '%s\n' "${FAKE_DEVICES-}" ;;
+  "project get-current") echo "${FAKE_PROJECT:-default}" ;;
   # Nothing exists under that name: the collision guard passes. The same call
   # enumerates volatile hwaddrs later, where an empty answer is also correct.
   "config show "*)
-    [ -n "${FAKE_VOLATILE:-}" ] && grep -q '^incus import ' "$FAKE_INCUS_LOG" || exit 1
-    printf 'config:\n  volatile.eth0.hwaddr: 00:16:3e:2f:11:aa\n  volatile.vsock_id: "77"\n' ;;
+    grep -q '^incus import ' "$FAKE_INCUS_LOG" || exit 1
+    [ -z "${FAKE_VOLATILE:-}" ] || printf 'config:\n  volatile.eth0.hwaddr: 00:16:3e:2f:11:aa\n  volatile.vsock_id: "77"\n' ;;
   # The id this run gave the box, or with FAKE_TAKEN that of somebody else's.
   "config get "*" user.box.id")
     if [ -n "${FAKE_TAKEN:-}" ] && [ "$(grep -c 'config get .* user.box.id' "$FAKE_INCUS_LOG")" -ge "$FAKE_TAKEN" ]; then
@@ -6211,6 +6275,26 @@ check "import: ...for the VM generation too, and not the box id (#311)" 0 "" imp
 FAKE_VOLATILE=1 importbox "$IWORK/volatile.log" "$MINTED_ART" >/dev/null 2>&1
 check "import: the source's vsock CID goes (#309)" 0 "" grep -q '^incus config unset work volatile.vsock_id' "$IWORK/volatile.log"
 check "import: ...and its MAC (#309)" 0 "" grep -q '^incus config unset work volatile.eth0.hwaddr' "$IWORK/volatile.log"
+import_devices() {
+  FAKE_VOLATILE=1 FAKE_DEVICES=$'expose-3000\neth0\nroot' importbox "$IWORK/devices.log" "$MINTED_ART"
+}
+check "import: the doors stay behind, and are named (#311)" 0 "box: not taken along: expose-3000" import_devices
+import_devices_order() {   # Incus refuses the change while the source's MAC is there
+  awk '/config unset work volatile.eth0.hwaddr/ { m = NR } /config device remove work -- expose-3000 $/ { d = NR }
+       /config device unset work eth0 ipv4.address/ { a = NR }
+       /^incus start / { s = NR } END { exit !(m && a && d && s && m < a && m < d && a < s && d < s) }' "$IWORK/devices.log"
+}
+check "import: ...after the source's MAC and before the start (#311)" 0 "" import_devices_order
+# A config that cannot be read is no config without them.
+mkdir "$IWORK/mute"; cat > "$IWORK/mute/incus" <<SHIM
+#!/bin/sh
+[ "\$1 \$2" != "config show" ] || { echo "Error: no config today" >&2; exit 1; }
+exec "$ISHIM/incus" "\$@"
+SHIM
+chmod +x "$IWORK/mute/incus"
+import_mute() { SHIM_PREFIX="$IWORK/mute" importbox "$IWORK/mute.log" "$MINTED_ART"; }
+check "import: a config that cannot be read ends it, with Incus's reason (#309)" 1 "Error: no config today" import_mute
+check "import: ...before the start (#309)" 1 "" grep '^incus start' "$IWORK/mute.log"
 # It rides the same pre-start 'config set' as the import record, so an imported
 # box is never observable wearing the identity of the box it came from.
 import_id_precedes_start() {
@@ -6774,6 +6858,17 @@ check "import: ...and a VM" 0 "imported work" carries "" virtual-machine
 check "import: ...one without snapshots or devices of its own" 0 "imported work" carries "i['snapshots'] = None; i['devices'] = {}"
 check "import: ...one whose last door was closed again" 0 "imported work" \
   carries "del devices['eth0']['ipv4.address'], devices['expose-3000'], devices['root']['size']"
+# Its doors gone, and the stamps of an import on it.
+again="config.update({'user.box.imported': 'x', 'user.box.imported.count': '1', 'user.box.imported.last.by': '0.11.0'})
+del devices['eth0']['ipv4.address'], devices['expose-3000']"
+check "import: a box that was imported comes in again" 0 "imported work" carries "$again"
+# A granted user's, past the wall: judged in their own project.
+granted() { instance_json virtual-machine "$1" > "$IWORK/instance.json"
+            SHIM_PREFIX="$RESTRICTED" FAKE_PROJECT=user-1000 FAKE_INSTANCE="$IWORK/instance.json" \
+              importbox "$CLOG" "" box-profile box-profile 1 --force; }
+check "import: a granted user's box comes in with --force" 0 "imported work" granted ""
+check "import: ...read in their project" 0 "" grep -q '^incus query /1.0/instances/work?recursion=1&project=user-1000 ' "$CLOG"
+check "import: ...and is refused like any other" 1 "device data: " granted "devices['data'] = {'type': 'disk', 'source': '/', 'path': '/host'}"
 check "import: a setting that box does not write is refused by name" 1 "  config raw.lxc" \
   carries "config['raw.lxc'] = 'lxc.hook.pre-start=/x'; config['security.privileged'] = 'true'"
 check "import: ...all of them" 0 "  config security.privileged" cat "$CLOG.out"
@@ -7112,6 +7207,16 @@ case "$*" in
   "network acl edit box-isolate")
     [ -z "${FAKE_BOXNET_ACLS:-}" ] || [ ! -e "${FAKE_FLUSHED:-/nonexistent}" ] || { echo "Error: No such file or directory" >&2; exit 1; } ;;
   "network acl show box-isolate") [ -n "${FAKE_HAVE_ACL:-}" ]     || exit 1 ;;
+  # FAKE_DOORS is a host with doors of 'box expose' (#312): web and api hold one
+  # address, old has one of another subnet, and tenant is in a granted project.
+  "list user.box=1 -f csv -c n")
+    [ "${FAKE_DOORS:-}" != FAIL ] || exit 1
+    [ -z "${FAKE_DOORS:-}" ] || { [ "$proj" = default ] && printf 'api\nold\nweb\n' || echo tenant; } ;;
+  "config device list "*)
+    [ "${FAKE_DOORS:-}" != HALF ] || exit 1
+    case "$4" in web) printf 'eth0\nexpose-8000\nexpose-3000\nexpose-lan\nroot\n' ;; *) printf 'eth0\nexpose-8000\n' ;; esac ;;
+  "config device get old eth0 ipv4.address") echo 10.99.0.7 ;;
+  "config device get "*" eth0 ipv4.address") echo 10.88.0.5 ;;
   "profile show box-profile")         [ -n "${FAKE_HAVE_PROFILE:-}" ] || exit 1 ;;
 esac
 exit 0
@@ -7402,7 +7507,7 @@ check "setup-host: ...before Incus is installed (#313)" 0 "" bash -c '
 mkdir -p "$W313/i/versions/1"; cp -r "$ROOT/host" "$ROOT/VERSION" "$ROOT/profiles" "$W313/i/versions/1/"
 installed() { env FAKE_UID=1000 FAKE_GROUPS="users incus-admin" PATH="$SETUPSHIM:$SHIMDIR:$PATH" \
   "${READY[@]}" "$@" bash "$W313/i/versions/1/host/setup-host.sh"; }
-check "setup-host: an installed copy completes (#313)" 0 "Host ready" installed FAKE_SUDO_LOG="$W313/done"
+check "setup-host: an installed copy completes (#313)" 0 "Host ready" installed FAKE_SUDO_LOG="$W313/done" FAKE_INCUS_LOG="$W313/done.incus"
 check "setup-host: ...and takes the installer's note away (#313)" 0 "" \
   grep -qxF "sudo rm -f $W313/i/host-setup-incomplete" "$W313/done"
 check "setup-host: a run that does not complete leaves the note (#313)" 1 "" installed FAKE_SUDO_FAIL="restart box-firewall" FAKE_SUDO_LOG="$W313/undone"
@@ -7412,6 +7517,31 @@ for u in box-firewall box-firewall-early; do
   check "setup-host: ...and starts it now (#312)" 0 "" grep -qE "systemctl restart( .*)? $u.service( |\$)" "$W313/done"
 done
 check "setup-host: ...and hooks both to nftables (#312)" 0 "" grep -qE 'sudo install .*/nftables-box.conf /etc/systemd/system/nftables.service.d/box.conf$' "$W313/done"
+# The ACL is written as a whole, and the doors of 'box expose' have rules in it (#312).
+check "setup-host: warns of a door outside boxnet's subnet (#312)" 0 "the door of old on its port 8000 does not answer" \
+  runsetup "${READY[@]}" FAKE_DOORS=1 FAKE_INCUS_LOG="$W313/doors"
+acl_ingress() { sed -n '/acl edit box-isolate$/,/^[^ ]*incus network set/{/ingress:/,$s/^  | //p}' "$1"; }
+cat > "$W313/want" <<'YAML'
+ingress:
+- action: allow
+  destination: 10.88.0.5/32
+  destination_port: "8000"
+  protocol: tcp
+  state: enabled
+- action: allow
+  destination: 10.88.0.5/32
+  destination_port: "3000"
+  protocol: tcp
+  state: enabled
+YAML
+check "setup-host: ...and keeps each other one's rule, once, and no more than that (#312)" 0 "" diff "$W313/want" <(acl_ingress "$W313/doors")
+check "setup-host: ...reading the default project alone (#312)" 1 "" grep -q 'incus list user.box' "$W313/doors"
+check "setup-host: without a door nothing may come in (#312)" 0 "ingress: []" acl_ingress "$W313/done.incus"
+for k in FAIL HALF; do
+  check "setup-host: doors that cannot be read end the run (#312): $k" 1 "without them would shut them" \
+    runsetup "${READY[@]}" FAKE_DOORS=$k FAKE_INCUS_LOG="$W313/doors-$k"
+  check "setup-host: ...with the ACL as it was (#312): $k" 1 "" grep -q 'acl edit' "$W313/doors-$k"
+done
 check "setup-host: an Incus on xtables is restarted when nothing runs (#313)" 0 "no instance is running" \
   runsetup "${READY[@]}" FAKE_DRIVER=xtables FAKE_DRIVER_STATE="$W313/drv" FAKE_INSTANCES='old,STOPPED' FAKE_SUDO_LOG="$W313/idle"
 check "setup-host: ...really (#313)" 0 "" grep -qxF 'sudo systemctl restart incus' "$W313/idle"
@@ -8755,6 +8885,10 @@ case "$*" in
     exit 1 ;;
   "storage show default") printf 'config: {}\ndriver: dir\nname: default\n' ;;
   "config show "*)        exit 1 ;;   # no leftover drill boxes
+  # One box with a door on 8000 (#312).
+  "--project default list user.box=1 -f csv -c n") [ "${FAKE_DOC_DOOR:-}" != FAIL ] || exit 1; [ -z "${FAKE_DOC_DOOR:-}" ] || echo web ;;
+  "--project default config device list web")       printf 'eth0\nexpose-8000\n' ;;
+  "--project default config device get web eth0 ipv4.address") echo 10.88.0.5 ;;
   "list"|"list "*)        ;;          # daemon answers; no instances to probe
 esac
 exit 0
@@ -8786,7 +8920,7 @@ if [ "$*" = "nft list ruleset" ]; then
     printf '\t}\n}\n'
   fi
   # A drop of Incus's own in the same words is not the host's.
-  [ "${FAKE_DOC_CHAINS:-}" = none ] || printf 'table inet incus {\n\tchain acl.boxnet {\n\t\tiifname "boxnet" drop\n\t}\n}\n'
+  [ "${FAKE_DOC_CHAINS:-}" = none ] || printf 'table inet incus {\n\tchain acl.boxnet {\n%b\t\tiifname "boxnet" drop\n\t}\n}\n' "${FAKE_DOC_RULE:-}"
 fi
 exit 0
 SHIM
@@ -8882,6 +9016,12 @@ for u in box-firewall-early box-firewall; do
   check "doctor: ...and one that is not enabled (#312)" 1 "DIRTY $u.service is disabled" docfw "FAKE_DOC_UNIT=is-enabled $u.service disabled"
 done
 check "doctor: ...one problem each, with the fix (#312)" 1 "1 problem(s)" docfw "FAKE_DOC_UNIT=is-active box-firewall.service failed"
+check "doctor: a door that the ACL has no rule for is a problem (#312)" 1 "DIRTY the door of web on its port 8000" docfw FAKE_DOC_DOOR=1
+check "doctor: ...also with a rule for another port (#312)" 1 "1 problem(s)" \
+  docfw FAKE_DOC_DOOR=1 FAKE_DOC_RULE='\t\toifname "boxnet" ip daddr 10.88.0.5 tcp dport 80 accept\n'
+check "doctor: ...and not with its rule (#312)" 0 "clean" \
+  docfw FAKE_DOC_DOOR=1 FAKE_DOC_RULE='\t\toifname "boxnet" ip daddr 10.88.0.5 tcp dport 8000 accept\n'
+check "doctor: ...and doors that cannot be read are said to be so (#312)" 1 "doors of box expose, so they were NOT checked" docfw FAKE_DOC_DOOR=FAIL
 check "doctor: Incus's rules gone from under boxnet are a problem (#312)" 1 "DIRTY Incus's rules for boxnet are MISSING" docfw FAKE_DOC_CHAINS=none
 check "doctor: ...and the remedy is named (#312)" 1 "sudo systemctl restart incus" docfw FAKE_DOC_CHAINS=none
 check "doctor: ...with what it does not put back (#312)" 1 "box restart <box> puts back a door" docfw FAKE_DOC_CHAINS=none
@@ -8910,8 +9050,8 @@ check "doctor: ...ipv4.address is JUDGED now, not just printed" 1 "DIRTY ipv4.ad
   rundoctor "$D1"
 check "doctor: ...naming what an unrecorded address costs" 1 "silently passes" rundoctor "$D1"
 check "doctor: ...ipv6 is still caught" 1 "IPv6 is on and NOT covered" rundoctor "$D1"
-check "doctor: ...and with nothing held, --fix is offered without qualification" 1 \
-  "run:  bash drill/doctor.sh --fix" rundoctor "$D1"
+check "doctor: ...and with nothing held, --fix is offered for some of the lines" 1 \
+  "Some of them this does:  bash drill/doctor.sh --fix" rundoctor "$D1"
 check "doctor: ...no line claims --fix cannot reach a key" 0 "" docnohold "$D1"
 # The acceptance criterion in one line: --fix on that state, then a fresh run.
 drifted "$D1"
@@ -9535,8 +9675,6 @@ rm -f "$UFWFN"; rm -rf "$FWSHIM" "$UFWSHIM" "$WFW"
 # be extracted and DRIVEN here: the drill itself needs real hardware, but the
 # arithmetic that decides "this run was short" must not.
 # ---------------------------------------------------------------------------
-LEDGERFN="$(mktemp)"
-awk '/^# >>> probe ledger/,/^# <<< probe ledger/' "$ROOT/drill/drill.sh" > "$LEDGERFN"
 check "probe ledger: extracted from drill.sh (guards the awk)" 0 "PHASE_EXPECT" cat "$LEDGERFN"
 check "probe ledger: the extracted block is valid bash" 0 "" bash -n "$LEDGERFN"
 
@@ -12207,7 +12345,8 @@ check "teardown-host: ...before anything is touched (#312)" 0 "" test ! -s "$TDW
 P3=$'default (current)\nuser-1000\nuser-1001'
 wipe() { nosudo 0 drill/wipe.sh TD_PROJECT="$P3" "$@"; }
 wiped() { grep -qxF "$1" "$TDW/log"; }
-check "wipe: a three-project daemon finishes clean" 0 "clean — no trace" wipe TD_TWIN=user-1001
+check "wipe: names a granted user's project, which stays (#312)" 0 "box revoke <user with uid 1001> --purge" wipe
+check "wipe: a three-project daemon finishes clean" 0 "clean — no instance" wipe TD_TWIN=user-1001
 # A profile in ANY project holds the shared network: the 0.10.0 release run found
 # user-1001/box-net after a loop over the current project alone (#263).
 for project in default user-1000 user-1001; do
