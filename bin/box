@@ -1333,12 +1333,16 @@ cp_land() {   # cp_land <the name it must have, or ''> <final> <command...>
   local rcs=(0 0)
   "$@" | LC_ALL=C tar -x -f - -C "$tmp/x" --no-same-owner --no-same-permissions 2>"$tmp/err" || rcs=("${PIPESTATUS[@]}")
   if [ "${rcs[1]}" -ne 0 ]; then
-    # Nothing came, and the other half has said why.
-    if [ "${rcs[0]}" -ne 0 ] && grep -qF 'This does not look like a tar archive' "$tmp/err"; then return "${rcs[0]}"; fi
+    # Nothing came: what tar says of that is not the reason.
+    if [ "${rcs[0]}" -ne 0 ] && grep -qF 'This does not look like a tar archive' "$tmp/err"; then
+      echo "box: the copy ended early, nothing was copied" >&2; return "${rcs[0]}"
+    fi
     strip_ansi <"$tmp/err" >&2
     echo "box: could not unpack what the box sent" >&2; return 1
   fi
-  [ "${rcs[0]}" -eq 0 ] || return "${rcs[0]}"
+  if [ "${rcs[0]}" -ne 0 ]; then
+    echo "box: the copy ended early, nothing was copied" >&2; return "${rcs[0]}"
+  fi
   # Everything is judged as it is on disk, where nobody but the caller can change it.
   local tops top
   mapfile -d '' -t tops < <(find "$tmp/x" -mindepth 1 -maxdepth 1 -printf '%f\0')

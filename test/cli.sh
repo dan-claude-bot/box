@@ -3509,7 +3509,7 @@ cat > "$AC/pull" <<SHIM
 #!/usr/bin/env bash
 case "\$*" in
   "exec work -- sh -c if "*) ;;
-  "exec work -- sh -c "*) [ -z "\${EVIL:-}" ] || exec cat "$AC/evil.tar" ;;
+  "exec work -- sh -c "*) [ -z "\${EVIL:-}" ] || { cat "$AC/evil.tar"; exit "\${EVIL_RC:-0}"; } ;;
   "file pull -r -- "*) exec cp -r --no-preserve=mode -P -- "$AC/root/\${4#work/}" "\$5" ;;
   "file pull -- "*) exec cp -P -- "$AC/root/\${3#work/}" "\$4" ;;
 esac
@@ -3543,6 +3543,12 @@ check "cp: a pipe as the destination is refused, not replaced" 1 "is not a file"
 check "cp: a path that is not in the box says so" 1 "no such path in the box: " pcp work:nothing got2
 cp_quiet() { pcp work:nothing got2 2>&1 | grep -c 'tar:\|unpack'; }
 check "cp: ...and nothing about an archive" 1 "0" cp_quiet
+# The box's half fails without a word: after a whole archive, and before any.
+cp_mute() { EVIL_RC=137 evilpcp chain work:e mute1; }
+check "cp: a half that fails in silence is said" 1 "box: the copy ended early, nothing was copied" cp_mute
+check "cp: ...and that is true" 1 "" test -e "$AC/host/mute1"
+cp_empty() { : > "$AC/evil.tar"; EVIL=1 EVIL_RC=137 pcp work:e mute1; }
+check "cp: ...also when nothing came" 1 "box: the copy ended early, nothing was copied" cp_empty
 mkdir "$AC/host/closed2"; echo old > "$AC/host/closed2/f"; chmod 500 "$AC/host/closed2"
 check "cp: a folder that cannot be written to is said in box's words" 1 "box: cannot write in closed2" pcp work:notes.md closed2/f
 mkdir -p "$AC/host/-dash"
