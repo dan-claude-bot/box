@@ -826,6 +826,10 @@ box does not require the box to be stopped for this. Snapshots here are
 stateless — no live memory is captured — so a rollback is crash-consistent:
 the box comes back the way a machine comes back from losing power. 'box down
 <box>' first if that matters.
+
+The doors of 'box expose' go back too, but not their ACL rules, which are the
+host's. Close the doors first ('box expose <box> --remove <port>'), or run 'box
+setup-host' afterwards, which makes the rules fit the doors there are.
 EOF
 ;;
     export) cat <<'EOF'
@@ -3893,11 +3897,19 @@ cmd_snapshot() {
 # delete. volatile.uuid tells them apart: every instance has one, and it changes
 # only in 'box import', before the first start.
 cmd_rm() {
-  local err first now said="" end=$((SECONDS + 30))
+  local err first now said="" end=$((SECONDS + 30)) devices pin d
   [ "${#args[@]}" -eq 1 ] || usage_error "'box rm' takes one box, got '${args[1]}' too. usage: $(synopsis_of rm)"
   first="$(exact_list "$inst" n,volatile.uuid)" || die "could not read ${args[0]} from Incus, so nothing was removed"
   # An absence counts only for a box that was seen.
   [ -n "$first" ] || die "no such box: ${args[0]} (see 'box list$at_remote')"
+  # The ACL rules of its doors, for after the delete: left there, they would let
+  # the host reach the next box with that address.
+  if ! devices="$(bounded 15 incus config device list "$inst" </dev/null)"; then
+    devices=""
+    echo "box: could not read the doors of ${args[0]}. If it had one of 'box expose', run 'box setup-host' afterwards, which removes its ACL rule" >&2
+  fi
+  devices="$(grep '^expose-' <<<"$devices" || true)"
+  [ -z "$devices" ] || pin="$(bounded 15 incus config device get "$inst" eth0 ipv4.address </dev/null)" || pin=""
   while ! err="$(incus delete -f "$inst" </dev/null 2>&1)"; do
     case "$err" in
       *"Instance is protected"*) end=0 ;;
@@ -3912,6 +3924,8 @@ cmd_rm() {
       if [ "$SECONDS" -ge "$end" ]; then now="$first"; break; fi
       sleep 2
     done
+    [ -z "$devices" ] || [ "$now" = "$first" ] \
+      || echo "box: if ${args[0]} was removed, run 'box setup-host' on its host: the ACL rules of its doors were left there" >&2
     # 0 in both cases: the caller has nothing left to try again. But only what
     # was seen is said: the box may have been renamed.
     if [ -z "$now" ]; then
@@ -3925,6 +3939,13 @@ cmd_rm() {
     fi
   done
   echo "box: removed ${args[0]}"
+  # The box is gone, so a rule that stays is said and is no failure of this.
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    if [ -n "$pin" ]; then drop_door_rule "$pin" "${d#expose-}" && continue
+    else echo "box: ${args[0]} had a door on port ${d#expose-} and no fixed address, so its ACL rule was not looked for" >&2; fi
+    echo "box: 'box setup-host' on the host of ${args[0]} removes a rule without a door" >&2
+  done <<<"$devices"
 }
 
 cmd_status() {

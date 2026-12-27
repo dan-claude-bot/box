@@ -3722,6 +3722,7 @@ cat > "$RDIR/incus" <<'SHIM'
 printf '%s\n' "$*" >> "$RSTATE/log"
 case "$*" in
   "config get --expanded "*" user.box") echo 1 ;;
+  "config device list "*) [ -z "${FAKE_DOORS:-}" ] || echo expose-80 ;;
   "delete -f "*)
     n=$(( $(cat "$RSTATE/tries") + 1 )); echo "$n" > "$RSTATE/tries"
     [ "$n" -lt "${FAKE_GONE_AFTER:-999}" ] || : > "$RSTATE/gone"
@@ -3761,6 +3762,8 @@ check "rm: ...at once, so a caller with a shorter limit has the reason (#307)" 1
 check "rm: a failed try after which the box is gone is a success, and says what was seen (#307)" 0 "there is no work any more: it was removed or renamed" \
   rms FAKE_REFUSE=9 FAKE_GONE_AFTER=1 -- work --force
 check "rm: ...after that one try (#307)" 0 "" grep -qx 1 "$RDIR/tries"
+check "rm: a box that went by itself: the rules that may be left are named" 0 "the ACL rules of its doors were left there" \
+  rms FAKE_DOORS=1 FAKE_REFUSE=9 FAKE_GONE_AFTER=1 -- work --force
 check "rm: a refusal waiting cannot change fails at once, with the reason (#307)" 1 "Instance is protected" \
   rms FAKE_REFUSE=99 FAKE_REASON="Instance is protected" -- work --force
 check "rm: ...one try (#307)" 0 "" grep -qx 1 "$RDIR/tries"
@@ -4084,6 +4087,18 @@ check "expose --remote: ...the rule is written on that host (#309)" 0 "" \
 px_nonet() { FAKE_NET_FAILS=1 px expose work2 3000; }
 check "expose: a network that cannot be read is Incus not answering (#309)" 1 "the incus daemon is not answering" px_nonet
 check "checkup --remote: the type is read on that remote (#309)" 0 "" px checkup work --remote lab
+px_gone() { grep -c "^network acl rule remove lab:box-isolate .*destination=10.1.2.9/32 destination_port=\(80\|3000\) " "$PXDIR/log"; }
+px_rm() { FAKE_DEVS='eth0\nexpose-80\nexpose-3000\nroot\n' px rm work2 --force --remote lab; }
+check "rm: the ACL rules of its doors go with the box" 0 "removed work2" px_rm
+check "rm: ...both, on that remote" 0 "2" px_gone
+px_rm_order() { awk '/^delete -f/ { d = NR } /^network acl rule remove/ && !r { r = NR } END { exit !(d && r && d < r) }' "$PXDIR/log"; }
+check "rm: ...after the delete, so that a box that stays keeps them" 0 "" px_rm_order
+px_rm_plain() { px rm work2 --force; ! px_changed; }
+check "rm: a box without doors touches no rule" 0 "removed work2" px_rm_plain
+px_rm_left() { FAKE_RULE="no daemon" px_rm; }
+check "rm: a rule that stays is said, and the box is gone all the same" 0 "'box setup-host' on the host of work2 removes a rule" px_rm_left
+px_rm_blind() { FAKE_DEVS_DEAD=1 px rm work2 --force; }
+check "rm: doors that cannot be read are said, and do not keep the box" 0 "could not read the doors of work2" px_rm_blind
 px_hung() { PATH="$PXDIR/quick:$PATH" FAKE_LIST_HANGS=1 px rm work --force; }
 check "rm: a list that hangs is ended, and nothing is removed (#307)" 1 "could not read work from Incus" px_hung
 # shellcheck disable=SC2016  # a literal in bin/box
