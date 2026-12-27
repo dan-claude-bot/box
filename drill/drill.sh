@@ -60,6 +60,8 @@
 #   C. Isolation baseline — does the trust boundary actually hold?
 #      (#15 section A)                                                     [11]
 #   E. box expose — a deliberate loopback door, opened and shut (#55).      [7]
+#   X. A box that has been used goes out with box export and comes back, twice,
+#      as a VM and as a container.                                         [2]
 #   D. The isolation contract, STATED — not rehearsed. What it used to apply
 #      live is shipped, so C tests the real stack and a run leaves no
 #      D-phase mutations behind.                                           [0]
@@ -169,7 +171,7 @@ while [ $# -gt 0 ]; do
     # tool asked directly for its phases answered with four of eight. The whole
     # list is inside the window now, and test/cli.sh asserts that by driving
     # --help against the ledger's own keys rather than against a fixed string.
-    -h|--help) sed -n '2,68p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,70p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "drill: unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -277,7 +279,7 @@ aud()  { audit+=("$*"); }                       # a measurement, for the record
 # emits no verdicts at all (install, host setup, the summary itself). A verdict
 # emitted under '-' lands in the '?' bucket and is reported, because an
 # unattributed probe means this table has drifted from the script.
-PHASE_ORDER=(I A B G C E D T)
+PHASE_ORDER=(I A B G C E X D T)
 declare -A PHASE_EXPECT=(
   [I]=1     # install.sh left a complete host stack (#64)
   [A]=8     # A1–A6, A8, A9 — Incus semantics (A7 prints, it does not judge)
@@ -294,6 +296,7 @@ declare -A PHASE_EXPECT=(
   [C]=11    # C1–C7, plus archive-is-up, the peer clone, and what a clone is:
             # its boots and its identity (#311)
   [E]=7     # box expose: add, list, info, the door, per-port, remove, shut
+  [X]=2     # export and import of a used box: the VM and a container
   [D]=0     # D states the settled contract; it judges only a failed baseline
             # M was migration — 10 probes that built a pre-0.4.0 stack to prove
             # a transition nobody is left to take. Phase and feature retired
@@ -1620,7 +1623,7 @@ fi
 inf "clearing anything a previous run left behind…"
 # One name at a time — 'incus delete -f a b c' aborts at the first MISSING name,
 # which is how run 2 inherited run 1's boxes and cascaded five false FAILs.
-for n in drill clone archive peer twin payroll cbprobe cbcopy cbnotours tpl codex grok; do
+for n in drill clone archive peer twin payroll cbprobe cbcopy cbnotours tpl codex grok tripct tripback; do
   timeout -k 5 60 incus delete -f "$n" >/dev/null 2>&1
 done
 if incus network show boxnet >/dev/null 2>&1; then
@@ -2092,9 +2095,10 @@ else no "box cp did not round-trip a file through /root as root:root"; fi
 mkdir -p "$cpd/tree/sub"; echo x > "$cpd/tree/sub/y"
 if box cp "$cpd/tree" archive:cptree >/dev/null 2>&1 \
    && [ "$(in_box archive sh -c 'find /root/cptree -not -user root | wc -l')" = 0 ] \
-   && [ "$(in_box archive cat /root/cptree/sub/y)" = x ]; then
-  ok "box cp copies a directory recursively, every entry root-owned (#278)"
-else no "box cp did not copy a directory recursively with root ownership"; fi
+   && [ "$(in_box archive cat /root/cptree/sub/y)" = x ] \
+   && box cp archive:cptree "$cpd/treeback" >/dev/null 2>&1 && [ "$(cat "$cpd/treeback/sub/y")" = x ]; then
+  ok "box cp copies a directory recursively, every entry root-owned, and back (#278)"
+else no "box cp did not copy a directory recursively with root ownership and back"; fi
 in_box archive useradd -m -s /bin/bash cpprobe >/dev/null 2>&1
 if box cp --user cpprobe "$cpd/f.txt" archive:deep/er/f.txt >/dev/null 2>&1 \
    && [ "$(in_box archive sh -c 'stat -c %U /home/cpprobe/deep /home/cpprobe/deep/er /home/cpprobe/deep/er/f.txt | sort -u')" = cpprobe ]; then
@@ -2367,6 +2371,45 @@ else
 fi
 
 # ===========================================================================
+phase X "X. A used box out with box export, and back in"
+# ===========================================================================
+# box import refuses every setting that box does not write and Incus does not
+# stamp. Its list of the stamps comes from Incus's source, so only a box that has
+# been used shows that none is missing: one with a door, a snapshot taken while
+# it ran, and a restart. Then what came back makes the trip again, as an import
+# has stamps of its own. Not in /tmp, which may be small.
+used_trip() {   # used_trip <box> <host port>
+  local b="$1" f="$TRIP/$1"
+  box expose "$b" 8092 "$2" && box snapshot "$b" trip && box restart "$b" && wait_box "$b" \
+    && in_box "$b" sh -c 'echo survives >/root/trip; sync' && box down "$b" \
+    && box export "$b" "$f.1" && box import "$f.1" --name tripback && rm -f "$f.1" \
+    && box down tripback && box export tripback "$f.2" && box rm tripback --force \
+    && box import "$f.2" --name tripback && [ "$(in_box tripback cat /root/trip)" = survives ]
+}
+TRIP="$(mktemp -d /var/tmp/box-drill.XXXXXX)"
+trip() {   # trip <box> <host port> <what it is>
+  if used_trip "$1" "$2" >"$TRIP/log" 2>&1 </dev/null; then
+    ok "a used $3 survives export and import, twice"
+  else
+    no "a used $3 did not survive export and import, twice"
+    tail -n 12 "$TRIP/log" | sed 's/^/          /'
+  fi
+  box rm tripback --force >/dev/null 2>&1
+  rm -f "$TRIP/$1".[12]
+}
+if [ "$gtyp" = VM ]; then
+  trip archive 18092 VM
+else
+  skipped X 1 "archive is a container on this host, so no VM made the trip"
+fi
+if box new --name tripct --container >"$TRIP/mint" 2>&1 </dev/null; then
+  trip tripct 18093 container
+else
+  no "could not mint the container for the trip: $(tail -n 1 "$TRIP/mint")"
+fi
+rm -rf "$TRIP"
+
+# ===========================================================================
 phase D "D. The isolation contract, stated"
 # ===========================================================================
 # Phase D used to REHEARSE the hardening on a throwaway host, because nobody
@@ -2414,11 +2457,11 @@ if [ "$KEEP" = 1 ]; then
 else
   phase T "T. Teardown — every box the drill minted is gone"
   # every name the drill can have left, whatever branch a partial run took
-  for n in drill clone archive peer twin tpl codex grok; do box rm "$n" --force >/dev/null 2>&1; done
+  for n in drill clone archive peer twin tpl codex grok tripct tripback; do box rm "$n" --force >/dev/null 2>&1; done
   # Assert OUR boxes are gone — not that the host is empty. The rm loop above
   # already embodies the discipline (only names the drill minted); demanding
   # 'no boxes yet' here would flag any pre-existing operator box as a failure.
-  leftover="$(box list 2>/dev/null | grep -E '^(drill|clone|archive|peer|twin|tpl|codex|grok)([[:space:]]|$)' || true)"
+  leftover="$(box list 2>/dev/null | grep -E '^(drill|clone|archive|peer|twin|tpl|codex|grok|tripct|tripback)([[:space:]]|$)' || true)"
   [ -z "$leftover" ] && ok "teardown: every box the drill minted is gone" \
                      || no "a drill box survived teardown: $(printf '%s' "$leftover" | awk '{print $1}' | tr '\n' ' ')"
 fi
