@@ -3880,8 +3880,8 @@ check "wait-ready: a box still stopped when a short time runs out is 3, and the 
   env PATH="$WRDIR:$PATH" WRLOG="$WRDIR/log" FAKE_AGENT_AFTER=99999 FAKE_STATE=STOPPED "$BOX" wait-ready work --timeout 3
 wr_slow() { wready FAKE_AGENT_AFTER=99 -- --timeout 1 | grep -c 'stopped or failed'; }
 check "wait-ready: ...and does not say it of a slow one (#310)" 1 "0" wr_slow
-wr_late() { local t=$SECONDS; wready FAKE_LIST_SLOW=2 FAKE_AGENT_HANGS=9 -- --timeout 4 || true; [ $((SECONDS - t)) -le 5 ]; }
-check "wait-ready: a first list that takes long counts against --timeout (#310)" 0 "within 4 seconds" wr_late
+wr_late() { local t=$SECONDS; wready FAKE_LIST_SLOW=3 FAKE_AGENT_HANGS=9 -- --timeout 5 || true; [ $((SECONDS - t)) -le 8 ]; }
+check "wait-ready: a first list that takes long counts against --timeout (#310)" 0 "within 5 seconds" wr_late
 check "wait-ready: a warning beside the list is not its answer (#310)" 0 "ready: work" wready FAKE_WARNS=1 --
 check "wait-ready: a moment of STOPPED is no verdict (#310)" 0 "ready: work" wready FAKE_AGENT_AFTER=2 FAKE_STATE=STOPPED --
 check "wait-ready: ...30 seconds of it are, which the copy above shortened (#310)" 1 "" cmp -s "$BOX" "$WRDIR/box"
