@@ -99,7 +99,7 @@ list() {
 
 # Every instance on this host with a device of type gpu or pci, by whatever hand,
 # a line each, and every other box once, with nothing after its fifth field:
-# project|name|type|status|1 for a box|device type|address|1 when it is as 'box gpu give' adds it|device name
+# project|name|type|status|1 for a box|device type|address|1 when it is as 'box gpu give' adds it|device name|1 when a profile has it
 # The layout of 'incus query' is as in foreign_config of bin/box.
 holders() {
   local json
@@ -107,18 +107,18 @@ holders() {
   LC_ALL=C awk '
     {
       match($0, /^\t*/); d = RLENGTH; s = substr($0, d + 1); sub(/,$/, "", s)
-      if (d == 1 && s == "{") { n = 0; box = ""; next }
+      if (d == 1 && s == "{") { n = 0; box = ""; split("", its); next }
       if (d == 1 && s == "}") {
         shown = 0
         for (i = 1; i <= n; i++) {
           if (type[i] != "gpu" && type[i] != "pci") continue
           if (type[i] == "gpu" && addr[i] == "" && vendor[i] != "" && vendor[i] != "10de") continue
           a = tolower(addr[i]); if (length(a) == 7) a = "0000:" a
-          own = (box && at_type == "virtual-machine" && dev[i] == "gpu" && props[i] == " gputype=physical pci=" a " type=gpu") ? 1 : ""
-          print project "|" name "|" at_type "|" status "|" box "|" type[i] "|" a "|" own "|" dev[i]
+          own = (its[dev[i]] && box && at_type == "virtual-machine" && dev[i] == "gpu" && props[i] == " gputype=physical pci=" a " type=gpu") ? 1 : ""
+          print project "|" name "|" at_type "|" status "|" box "|" type[i] "|" a "|" own "|" dev[i] "|" (its[dev[i]] ? "" : 1)
           shown = 1
         }
-        if (box && !shown) print project "|" name "|" at_type "|" status "|1||||"
+        if (box && !shown) print project "|" name "|" at_type "|" status "|1|||||"
         next
       }
       if (!match(s, /^"([^"\\]|\\.)*": /)) next
@@ -128,6 +128,7 @@ holders() {
       if (d == 2 && k == "type") at_type = v
       if (d == 2 && k == "status") status = v
       if (d == 3 && at[2] == "expanded_config" && (k == "user.box" || k == "user.claudebox") && v == "1") box = 1
+      if (d == 3 && at[2] == "devices") its[k] = 1
       if (d == 3 && at[2] == "expanded_devices") { dev[++n] = k; type[n] = addr[n] = props[n] = vendor[n] = "" }
       if (d == 4 && at[2] == "expanded_devices") {
         props[n] = props[n] " " k "=" v

@@ -749,21 +749,25 @@ box gpu take --restart           # back to the host
 A host with more than one card takes its address, as listed: `box gpu give work
 08:00.0`. One box has one card, and one card is in one box.
 
-**Boxes of granted users** are found too, in every project of the host, and listed as
-`user-1001/work`. Where two have a box of that name, box asks which one. The user
-starts, stops and restarts their box with the card; without `sudo` they can neither
-move the card nor take it back.
+**Boxes of granted users.** A name alone is a box of your own `box list`. A granted
+user's is named with its project: `box gpu give user-1001/work`. That user starts,
+stops and restarts the box with the card; without `sudo` they can neither move the
+card nor take it back. Their `box start` cannot see whether another user's box runs
+with the same card.
 
-What `box grant` closes, and `give` opens for one project: attaching cards with plain
-`incus`. Incus knows only all of the host's cards or none. So **as long as a box of a
-user has a card, that user can attach every other graphics card of the host**, to a
-container too, take their own card off, or put it in another box of theirs. A second
+`box grant` closes attaching cards with plain `incus`, and `give` opens it for the
+one project. Incus knows only all of the host's cards or none. So **as long as a box
+of a user has a card, that user can attach every other graphics card of the host**, to
+a container too, copy the device to other boxes of theirs, or take it off. A second
 card that must stay out of their reach means: give the first to nobody but an admin's
-box. The user can also keep a snapshot from that time. Incus 6.0, Debian 13's, lets them
-restore it with plain `incus` when the card has gone elsewhere, and start the box with
-it (Incus 7.0 refuses). Then the box that has the card loses it, or Incus hangs until
-that box stops. `take` and `give` name such snapshots: have them deleted. Projects
-granted before this version stay open until `box grant <user>` runs again.
+box. What they do beside a `give` or `take` is seen: those fail as long as anything of
+theirs holds a card that box did not give, and name it.
+
+A snapshot from that time still names the card. When the card has gone elsewhere,
+`box restore` refuses it, and so does Incus for a granted user: Debian 13's from
+6.0.4-2+deb13u8 on, and 7.0. An older one lets them restore it with plain `incus` and
+start it, which can hang the host, so keep Incus up to date. `box new --from
+work/label` makes a box of such a snapshot without the card.
 
 **The card stays the box's until `take`**, while the box is down and over a
 restart of the box or the host. In that time the host cannot use it. Its record is
@@ -784,8 +788,10 @@ such a user. Between `box restart` and the start behind it, and at a restart fro
 inside the box, nothing looks: do not run one on that host while a box has the card.
 
 **The card is the host's only one.** Then `give` ends the host's screen, and it
-stays dark until `take`, also after a restart of the host. The text console is let go
-and brought back by box itself. A desktop is ended by you, with all its programs, so
+stays dark until `take`, also after a restart of the host. After `take` a desktop has
+its screen again. **The text console may not**: it comes back only with a driver that
+draws one, NVIDIA's from version 570 on. Debian 13's 550 does not, and there it stays
+dark until the host restarts. A desktop is ended by you, with all its programs, so
 work over SSH from another machine:
 
 ```sh
@@ -797,7 +803,8 @@ sudo systemctl start display-manager
 ```
 
 Without SSH the keyboard still works, in the dark: Ctrl+Alt+F2, your name, your
-password, `box gpu take --restart`, your password again for `sudo`.
+password, `box gpu take --restart`, your password again for `sudo`, and then
+`sudo reboot`.
 
 **What the host needs:** VT-d or AMD-Vi/IOMMU on in the BIOS, and a slot whose
 IOMMU group holds nothing but the card; `give` says if not. **What the box needs:**
@@ -814,8 +821,8 @@ A box with a card takes all its memory at the start.
 
 | Command | With a card |
 |---|---|
-| `box new --from` | the clone starts without it |
-| `box restore` | stop the box first; refused where the snapshot has not the same card as the box now: take it off, restore, give it again |
+| `box new --from` | the clone never has it, from a snapshot of that time too |
+| `box restore` | stop the box first; refused where the snapshot has not the same card as the box now. Snapshot without the card: `box gpu take`, restore, give it again. Snapshot with a card that the box does not have: `box new --name <new> --from <box>/<label>` |
 | `box rm` | stop the box first, also with `--force`; then the card is with nobody until `give` or `take` |
 | `box down --force` | does what you say, but a card cut off like that may not work until the host restarts |
 | `box export` | refused, for snapshots of that time too, as an import takes no such file |
@@ -825,15 +832,9 @@ A box with a card takes all its memory at the start.
 **After an interruption** (a power cut, ^C) no two boxes have the card. `box gpu`
 says where it is, and `give` or `take` goes on from there.
 
-**A card you gave a box by hand** (`incus config device add ...`) is listed as that,
-and box leaves it alone. To hand it over, stop the box, take the device off, and
-give it with box; `box gpu give` prints these lines for your box and device:
-
-```sh
-incus --project default stop work
-incus --project default config device remove work mygpu
-box gpu give work 08:00.0
-```
+**A card you gave a box by hand** (`incus config device add ...`), or that a profile
+gives it, is listed as that, and box leaves it alone. `give` and `take` print the
+command that takes it off; after that, give it with box.
 
 **What it costs in isolation.** The box controls that hardware. The IOMMU keeps it
 out of the host's memory, but what a box leaves in the card's memory or firmware,

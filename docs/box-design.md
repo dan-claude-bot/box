@@ -251,9 +251,9 @@ So box moves a card once, and keeps it:
   says it pins the driver. The write is harmless where it is not needed.
 - **Off before on.** The device leaves the old box before it reaches the new one,
   and both are stopped. What ends in between leaves the card with nobody, and the
-  same command goes on from there. `box restore` and `box new --from` bring devices
-  along, so they do not run beside a `give`, and a restore that would change who has
-  the card is refused.
+  same command goes on from there. `box restore` brings devices
+  along, so with a card it does not run beside a `give`, and one that would change who
+  has the card is refused. `box new --from` leaves the card out of the copy itself.
 - **Never by force.** A box with a card is stopped by its own shutdown or not at
   all: a card cut off in its work may not reset until the host restarts.
 - **`box-gpu.service`** claims the kept cards at boot, before the host's drivers
@@ -269,8 +269,11 @@ can be in any project.
 
 `restricted.devices.gpu` of a granted project is `block`, and `allow` only while a box
 in it has a card, since Incus refuses to add the device otherwise. The key
-has no list of addresses, unlike the one for PCI devices. `give` and `take` close every
-granted project that has no card, so an interruption is put right by the next one.
+has no list of addresses, unlike the one for PCI devices. While it is open the user can
+act at any moment, so nothing that box read earlier counts. `give` and `take` close the
+project before the card goes on: Incus refuses that as long as an instance or a profile
+there has a card, and that refusal is a failure of the command. At the end they read once
+more who has the card. An interruption is put right by the next `give` or `take`.
 
 ## Multi-user hosts: access tiers
 

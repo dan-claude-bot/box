@@ -17,7 +17,7 @@ unset BOX_YES
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # No check here looks at this machine's own cards: 'box gpu' and what asks for a
 # card before a start see an empty host, but for the section that builds one.
-BOX_GPU_ROOT="$(mktemp -d)"; export BOX_GPU_ROOT
+BOX_GPU_ROOT="$(mktemp -d)" || exit 1; export BOX_GPU_ROOT
 PASS=0 FAIL=0
 
 # check <desc> <want_exit> <want_substr> <cmd...>
@@ -14236,22 +14236,54 @@ cat > "$GB/incus" <<'SHIM'
 #!/usr/bin/env bash
 # An Incus whose instances are directories: type, status, project, box, noted (the
 # driver it found at the start), devices/<name> with a key=value a line, sorted,
-# and snaps/<label>/<device> alike.
+# and snaps/<label>/<device> alike. profile names the one it has beside 'default':
+# profiles/<name>/<device>, in its project. A granted user sees their project alone.
+# FAKE_USER="<n> <what>": before the n-th call the user of user-1001 does that.
 . "${0%/*}/lib"
-P="${INCUS_PROJECT:-default}"; I="$R/inst"
+own=""; case "$FAKE_UID $FAKE_GROUPS" in "0 "*|*incus-admin*) ;; *) own="user-$FAKE_UID" ;; esac
+P="${INCUS_PROJECT:-${own:-default}}"; I="$R/inst"
 [ "${1:-}" != --project ] || { P="$2"; shift 2; }
 [ "$P" = default ] || I="$R/proj/$P/inst"   # with $R/proj/<project>/gpu: allow or block
 echo "incus $*$([ "$P" = default ] || echo " in $P")" >> "$R/log"
+[ -z "$own" ] || [ "$P" = "$own" ] || { echo "Error: Certificate is restricted" >&2; exit 1; }
+if [ -n "${FAKE_USER:-}" ]; then
+  echo x >> "$R/calls"
+  [ "$(grep -c x "$R/calls")" != "${FAKE_USER%% *}" ] || ( w="${FAKE_USER#* }"; export FAKE_USER="" FAKE_CUT=none FAKE_UID=1001 FAKE_GROUPS=incus INCUS_PROJECT=user-1001; gpu_as() { "$0" "$@" >> "$R/user" 2>&1 && echo "did: $*" >> "$R/user"; }
+    dev="gpu gputype=physical pci=0000:08:00.0"; was="$(<"$R/crimes")"   # what the user breaks is not box's doing
+    # shellcheck disable=SC2086  # words
+    case "$w" in
+      copy) gpu_as copy dev evil ;;
+      add) gpu_as config device add two gpu $dev ;;
+      other-name) gpu_as config device add two mine $dev ;;
+      add+start) gpu_as config device add two gpu $dev && gpu_as start two ;;
+      profile) gpu_as profile device add used gpu $dev ;;
+      unused-profile) gpu_as profile device add free gpu $dev ;;
+      rename) gpu_as rename dev dev9 ;;
+      start) gpu_as start dev ;;
+      stop) gpu_as stop dev ;;
+      delete) gpu_as delete dev ;;
+      remove) gpu_as config device remove dev gpu ;;
+      restore) gpu_as snapshot restore dev old ;;
+    esac; printf '%s' "$was" > "$R/crimes" )
+fi
 [ -z "${FAKE_DEAD:-}" ] || { echo "Error: no daemon here" >&2; exit 1; }
 case "$*" in ${FAKE_FAILS:-nothing}) echo "Error: refused by the test" >&2; exit 1 ;; esac
-card_of() { sed -n 's/^pci=//p' "$I/$1/devices/"* 2>/dev/null; }
+devs() {   # devs <instance's directory>: its own devices' files, and its profile's
+  local f p; p="${1%/inst/*}/profiles/$(cat "$1/profile" 2>/dev/null)"
+  for f in "$1"/devices/*; do [ ! -e "$f" ] || echo "$f"; done
+  for f in "$p"/*; do [ ! -f "$f" ] || [ -e "$1/devices/${f##*/}" ] || echo "$f"; done
+}
+card_in() { devs "$1" | while read -r f; do sed -n 's/^pci=//p' "$f"; done; }
+card_of() { card_in "$I/$1"; }
+closed() { [ "$P" != default ] && [ "$(cat "$R/proj/$P/gpu")" != allow ]; }
+no_gpu() { echo "Error: Failed checking if $1 allowed: Invalid device \"$2\" on $3 of project \"$P\": GPU devices are forbidden" >&2; exit 1; }
 to() { bind_to "$1" ""; echo "${2:-(null)}" > "$pci/devices/$1/driver_override"; probe "$1"; }   # as DeviceDriverOverride
 up() {
   local a o; a="$(card_of "$1")"
   if [ -n "$a" ]; then
     [ -e "$pci/devices/$a" ] || { echo "Error: Failed to detect requested GPU device" >&2; exit 1; }
     case "$(driver "$a")" in nvidia|nouveau) echo "start of $1 unbinds a live $(driver "$a")" >> "$R/crimes" ;; esac
-    for o in "$R"/inst/* "$R"/proj/*/inst/*; do [ ! -e "$o" ] || [ "$o" = "$I/$1" ] || [ "$(cat "$o/status")" = Stopped ] || [ "$(sed -n 's/^pci=//p' "$o"/devices/* 2>/dev/null)" != "$a" ] || echo "$1 and ${o##*/} run with $a" >> "$R/crimes"; done
+    for o in "$R"/inst/* "$R"/proj/*/inst/*; do [ ! -e "$o" ] || [ "$o" = "$I/$1" ] || [ "$(cat "$o/status")" = Stopped ] || [ "$(card_in "$o")" != "$a" ] || echo "$1 and ${o##*/} run with $a" >> "$R/crimes"; done
     [ ! -e "${a:+$pci/devices/${a%.*}.1/sound}" ] || ! grep -qs . "$R/sound-open" || echo "start of $1 waits for the sound" >> "$R/crimes"
     mkdir -p "$R/sys/module/vfio_pci"
     driver "$a" > "$I/$1/noted"; to "$a" vfio-pci; [ ! -e "$pci/devices/${a%.*}.1" ] || to "${a%.*}.1" vfio-pci
@@ -14265,24 +14297,28 @@ down() {
   echo Stopped > "$I/$1/status"
 }
 stopped() { [ "$(cat "$I/$1/status")" = Stopped ] || { echo "Error: The instance is running" >&2; exit 1; }; }
-yaml() { local f; echo "architecture: x86_64"; echo "devices:"; for f in "$1"/*; do [ -e "$f" ] || continue; echo "  ${f##*/}:"; sed 's/^/    /; s/=/: /' "$f"; done; echo "ephemeral: false"; }
-json() {
-  local i f k v c c2
+yaml() { local f; echo "architecture: x86_64"; echo "devices:"; for f; do [ -e "$f" ] || continue; echo "  ${f##*/}:"; sed 's/^/    /; s/=/: /' "$f"; done; echo "ephemeral: false"; }
+json() {   # without a process of its own for each file: this is asked often
+  local i f a v c c2 k p file
   echo "["; c=""
   for i in "$R"/inst/* "$R"/proj/*/inst/*; do
     [ -e "$i" ] || continue
+    [ -z "$own" ] || [ "$(<"$i/project")" = "$own" ] || continue
     [ -z "$c" ] || printf '\t},\n'; c=1
-    printf '\t{\n\t\t"architecture": "x86_64",\n\t\t"config": {},\n\t\t"expanded_config": {\n\t\t\t"limits.memory": "4GiB"'
+    printf '\t{\n\t\t"architecture": "x86_64",\n\t\t"config": {},\n\t\t"devices": {'
+    c2=""; for f in "$i"/devices/*; do printf '%s\n\t\t\t"%s": {\n\t\t\t\t"type": "x"\n\t\t\t}' "$c2" "${f##*/}"; c2=","; done
+    printf '\n\t\t},\n\t\t"expanded_config": {\n\t\t\t"limits.memory": "4GiB"'
     [ ! -s "$i/box" ] || printf ',\n\t\t\t"user.box": "1"'
     printf '\n\t\t},\n\t\t"expanded_devices": {'
-    c2=""
-    for f in "$i"/devices/*; do
-      [ -e "$f" ] || continue
-      printf '%s\n\t\t\t"%s": {' "$c2" "${f##*/}"; c2=","; k=""
-      while IFS='=' read -r a v; do printf '%s\n\t\t\t\t"%s": "%s"' "$k" "$a" "$v"; k=","; done < "$f"
+    c2=""; p=none; [ ! -e "$i/profile" ] || p="$(<"$i/profile")"
+    for file in "$i"/devices/* "${i%/inst/*}/profiles/$p"/*; do
+      f="${file##*/}"; [ -f "$file" ] || continue
+      [ "$file" = "$i/devices/$f" ] || [ ! -e "$i/devices/$f" ] || continue
+      printf '%s\n\t\t\t"%s": {' "$c2" "$f"; c2=","; k=""
+      while IFS='=' read -r a v; do printf '%s\n\t\t\t\t"%s": "%s"' "$k" "$a" "$v"; k=","; done < "$file"
       printf '\n\t\t\t}'
     done
-    printf '\n\t\t},\n\t\t"name": "%s",\n\t\t"project": "%s",\n\t\t"status": "%s",\n\t\t"type": "%s"\n' "${i##*/}" "$(cat "$i/project")" "$(cat "$i/status")" "$(cat "$i/type")"
+    printf '\n\t\t},\n\t\t"name": "%s",\n\t\t"project": "%s",\n\t\t"status": "%s",\n\t\t"type": "%s"\n' "${i##*/}" "$(<"$i/project")" "$(<"$i/status")" "$(<"$i/type")"
   done
   [ -z "$c" ] || printf '\t}\n'; echo "]"
 }
@@ -14290,20 +14326,31 @@ a=("$@"); for n in "${!a[@]}"; do a[n]="${a[n]#local:}"; done; set -- "${a[@]}"
 case "$*" in
   "query /1.0/instances?recursion=1&all-projects=true") json ;;
   "project get-current") echo default ;;
-  "project list "*) echo "default (current)"; ls "$R/proj" 2>/dev/null ;;
+  "project list "*) echo "default (current)"; ls "$R/proj" 2>/dev/null || : ;;
   "project get "*" restricted.devices.gpu") cat "$R/proj/$3/gpu" ;;
   "project set "*" restricted.devices.gpu "*)
-    [ "$5" = allow ] || ! grep -qs '^type=gpu' "$R/proj/$3/inst/"*/devices/* || { echo "Error: Conflict detected when changing \"restricted.devices.gpu\" in project \"$3\": Invalid value: GPU devices are forbidden" >&2; exit 1; }
+    P="$3"; w='update of project'
+    if [ "$5" = block ]; then
+      for i in "$R/proj/$3/inst/"*; do for f in $(devs "$i"); do ! grep -qx type=gpu "$f" || no_gpu "$w" "${f##*/}" "virtual-machine \"${i##*/}\""; done; done
+      for f in "$R/proj/$3/profiles/"*/*; do [ ! -e "$f" ] || { i="${f%/*}"; no_gpu "$w" "${f##*/}" "profile \"${i##*/}\""; }; done
+    fi
     echo "$5" > "$R/proj/$3/gpu"; step ;;
   "config get --expanded "*" user.box") [ -e "$I/$4" ] && cat "$I/$4/box" ;;
   "config get --expanded "*" limits.memory") echo "${FAKE_MEMORY:-4GiB}" ;;
   "config get "*) ;;
-  "config show "*/*) d="$I/${3%%/*}/snaps/${3#*/}"; [ -e "$d" ] || { echo "Error: Instance snapshot not found" >&2; exit 1; }; yaml "$d" ;;
-  "config show "*) [ -e "$I/$3" ] || exit 1; yaml "$I/$3/devices" ;;
+  "config show --expanded "*/*) d="$I/${4%%/*}/snaps/${4#*/}"; [ -e "$d" ] || { echo "Error: Instance snapshot not found" >&2; exit 1; }; yaml "$d"/* ;;
+  # shellcheck disable=SC2046  # one word for each file
+  "config show --expanded "*) [ -e "$I/$4" ] || exit 1; yaml $(devs "$I/$4") ;;
   "config device list "*) ls "$I/$4/devices" ;;
   "config device remove "*) stopped "$4"; shift 4; [ "$1" != -- ] || shift; n="${a[3]}"; for d; do rm "$I/$n/devices/$d" || exit 1; done; step ;;
+  "profile device add "*)
+    ! closed || no_gpu "profile update" "$5" "profile \"$4\""
+    n="$R${own:+/proj/$own}/profiles/$4"; mkdir -p "$n"; t="$6"; n="$n/$5"; shift 6; { printf '%s\n' "$@"; echo "type=$t"; } | sort > "$n" ;;
+  "rename "*) stopped "$2"; mv "$I/$2" "$I/$3" ;;
   "config device add "*)
-    [ "$P" = default ] || [ "$(cat "$R/proj/$P/gpu")" = allow ] || { echo "Error: Failed checking if instance update allowed: GPU devices are forbidden" >&2; exit 1; }
+    [ -e "$I/$4" ] || { echo "Error: Instance not found" >&2; exit 1; }
+    [ ! -e "$I/$4/devices/$5" ] || { echo "Error: The device already exists" >&2; exit 1; }
+    ! closed || no_gpu "instance update" "$5" "virtual-machine \"$4\""
     stopped "$4"; n="$4/devices/$5"; t="$6"; shift 6; { printf '%s\n' "$@"; echo "type=$t"; } | sort > "$I/$n"; step ;;
   "list user.box=1 "*) for i in "$I"/*; do echo "${i##*/},$(tr '[:lower:]' '[:upper:]' < "$i/status"),VIRTUAL-MACHINE,0"; done ;;
   "list ^"*)
@@ -14313,8 +14360,20 @@ case "$*" in
   "start "*) up "$2"; step ;;
   "restart "*) down "$2"; up "$2" ;;
   "snapshot list "*) ls "$I/$3/snaps" 2>/dev/null ;;
-  "snapshot restore "*) stopped "$3"; rm -rf "$I/$3/devices"; cp -r "$I/$3/snaps/$4" "$I/$3/devices"; step ;;
-  "copy "*) s="$I/${2%%/*}"; cp -r "$s" "$I/$3"; case "$2" in */*) rm -r "$I/$3/devices"; cp -r "$s/snaps/${2#*/}" "$I/$3/devices" ;; esac; rm -rf "$I/$3/pid" "$I/$3/snaps"; echo Stopped > "$I/$3/status"; step ;;
+  "snapshot restore "*)
+    # As 7.0 and Debian's 6.0.4 do since deb13u8 (CVE-2026-48751).
+    ! closed || ! grep -qsx type=gpu "$I/$3/snaps/$4/"* || no_gpu "snapshot restore" gpu "virtual-machine \"$3\""
+    stopped "$3"; rm -rf "$I/$3/devices"; cp -r "$I/$3/snaps/$4" "$I/$3/devices"; step ;;
+  "copy "*)
+    s="$I/${2%%/*}"; d="$s/devices"; case "$2" in */*) d="$s/snaps/${2#*/}" ;; esac
+    [ -e "$d" ] || { echo "Error: Instance not found" >&2; exit 1; }
+    n="$I/$3"; m=" ${*:4} "
+    for f in "$d"/*; do
+      [[ "$m" == *" -d ${f##*/},type=none "* ]] || ! grep -qx type=gpu "$f" || ! closed || no_gpu "instance creation" "${f##*/}" "virtual-machine \"$3\""
+    done
+    mkdir -p "$n/snaps"; cp -r "$s"/{type,project,box} "$n/"; cp "$s/profile" "$n/" 2>/dev/null; cp -r "$d" "$n/devices"; echo Stopped > "$n/status"
+    shift 3
+    while [ $# -gt 0 ]; do case "$2" in *,type=none) echo type=none > "$n/devices/${2%,*}" ;; esac; shift 2; done; step ;;
   "delete -f "*) down "$3"; rm -r "${I:?}/$3" ;;
   "delete "*) stopped "$2"; rm -r "${I:?}/$2" ;;
 esac
@@ -14354,7 +14413,7 @@ gpu_sound() {   # gpu_sound on|off: a program of the host with the card's sound 
   if [ "$1" = on ]; then gpu_user 70 pipewire /dev/snd/controlC1; echo x > "$GH/sound-open"; echo 1; else rm -r "$GH/proc/70" "$GH/sound-open"; echo 0; fi > "$GH/sys/bus/pci/drivers/snd_hda_intel/module/refcnt"
 }
 gpu_user() { mkdir -p "$GH/proc/$1/fd"; echo "$2" > "$GH/proc/$1/comm"; ln -s "$3" "$GH/proc/$1/fd/5"; }
-gpu_env() { env BOX_GPU_ROOT="$GH" FAKE_UID=1000 FAKE_GROUPS="${GROUPS_NOW-incus-admin}" PATH="$GB:$SHIMDIR:$NOSUDO" NO_COLOR=1 "$@" </dev/null; }
+gpu_env() { env BOX_GPU_ROOT="$GH" FAKE_UID="${UID_NOW-1000}" FAKE_GROUPS="${GROUPS_NOW-incus-admin}" PATH="$GB:$SHIMDIR:$NOSUDO" NO_COLOR=1 "$@" </dev/null; }
 g() { : > "$GH/log"; gpu_env "$GT/bin/box" "$@"; }
 gq() { g "$@" >/dev/null 2>&1; }
 gpu_state() {   # <the card's driver> <override> <kept?> <who has the device>
@@ -14474,7 +14533,7 @@ check "gpu give: a dead card" 1 "does not answer" g gpu give work
 check "gpu give: ...changing nothing" 0 "" gpu_untouched
 gpu_host_new; gpu_box ct Stopped container
 check "gpu give: a container" 1 "Give it to a VM box" g gpu give ct
-check "gpu give: no such box" 1 "no such box on this host: nix" g gpu give nix
+check "gpu give: no such box" 1 "no such box: nix" g gpu give nix
 check "gpu give: a card that is not there" 2 "no NVIDIA card '09:00.0'" g gpu give work 09:00.0
 check "gpu give: ...nor is a pattern one" 2 "no NVIDIA card" g gpu give work '..:00.0'
 check "gpu: --remote" 1 "without --remote" g gpu give work --remote lab
@@ -14492,8 +14551,9 @@ gq gpu give work
 exec 8<"$GH/etc/box/gpu.lock"; flock 8
 printf '#!/bin/sh\nexit 1\n' > "$GB/flock"; chmod +x "$GB/flock"   # the ten seconds are over
 check "gpu take: another one at work" 1 "another box command is busy with a card" g gpu take
-check "gpu: ...nor does a restore beside it" 1 "another box command is busy" g restore work bare --force
-check "gpu: ...nor a clone" 1 "another box command is busy" g new --name copy --from lab
+mkdir "$GH/inst/lab/snaps/with"; printf 'gputype=physical\npci=0000:08:00.0\ntype=gpu\n' > "$GH/inst/lab/snaps/with/gpu"; mkdir "$GH/inst/lab/snaps/bare"
+check "gpu: ...nor does a restore beside it" 1 "another box command is busy" g restore lab with --force
+check "gpu: ...one without a card does not wait" 0 "restored lab to bare" g restore lab bare --force
 rm "$GB/flock"; exec 8<&-
 rm "$GH/etc/box/gpu.lock"
 check "gpu give: no lock, no give" 1 "run box setup-host" g gpu give lab
@@ -14691,7 +14751,7 @@ by_hand() { gpu_host_new; printf '%s\n' "${@:3}" > "$GH/inst/$1/devices/$2"; }
 by_hand work mygpu pci=0000:08:00.0 type=gpu
 check "gpu: a card given by hand is listed as that" 0 "given by hand (device 'mygpu', project default); work is stopped, the card's driver is nvidia" g gpu
 check "gpu give: ...is refused, with the commands" 1 "incus --project default config device remove work mygpu" g gpu give lab
-check "gpu give: ...and what comes after" 1 "box:   box gpu give lab 08:00.0" g gpu give lab
+check "gpu give: ...and what comes after" 1 "then run this again" g gpu give lab
 check "gpu give: ...also to the box that has it" 1 "config device remove work mygpu" g gpu give work
 check "gpu take: ...too" 1 "config device remove work mygpu" g gpu take 08:00.0
 check "gpu: ...changing nothing" 0 "" gpu_untouched
@@ -14748,12 +14808,16 @@ check "export: ...names the way" 1 "box gpu take" g export work "$GW/x.tar.gz"
 gq down lab
 check "export: a snapshot with a card" 1 "these snapshots of lab have a graphics card or PCI device, and 'box import' would refuse the file: with" g export lab "$GW/x.tar.gz"
 check "export: ...goes without the snapshots" 0 "exported lab" g export lab "$GW/x.tar.gz" --instance-only
-# shellcheck disable=SC2030,SC2031  # for this subshell only
-gpu_leave() { gpu_env incus copy "$1" copy; ( eval "$(sed -n '/^bounded() {/,/^}/p; /^hardware_of() {/,/^}/p; /^leave_devices() {/,/^}/p' "$BOX")"; export BOX_GPU_ROOT="$GH"; PATH="$GB:$NOSUDO"; leave_devices copy ); }
-check "clone: leaves the card with its source, and says so" 0 "not taken along: gpu" gpu_leave work
+# The parts of 'box new --from' that deal with the card.
+# shellcheck disable=SC2016  # the script's own text
+{ sed -n '/^bounded() {/,/^}/p; /^hardware_of() {/,/^}/p; /^leave_devices() {/,/^}/p' "$BOX"
+  echo 'die() { echo "box: $*" >&2; exit 1; }; one() { copyargs=()'
+  sed -n '/# A card stays with its source. With type=none/,/^    incus copy/p; /^    leave_devices "$instance"/p' "$BOX"; echo '}; one'; } > "$GW/clone"
+gpu_clone() { gpu_env srcref="$1" instance=copy bash "$GW/clone"; }
+check "clone: leaves the card with its source, and says so" 0 "not taken along: gpu" gpu_clone work
 check "clone: ...really" 0 "vfio-pci vfio-pci 1 work:gpu" gpu_state
 rm -r "$GH/inst/copy"
-check "clone: ...of a snapshot too" 0 "not taken along: gpu" gpu_leave lab/with
+check "clone: ...of a snapshot too" 0 "not taken along: gpu" gpu_clone lab/with
 rm -r "$GH/inst/copy"
 check "rm: says whose the card is now" 0 "its card 08:00.0 is with nobody now. Back to the host: box gpu take 08:00.0" g rm work --force
 check "rm: ...it is not cut off by force" 1 "" grep -q 'delete -f' "$GH/log"
@@ -14765,22 +14829,30 @@ check "rm: ...of a box without a card nothing is said" 1 "" bash -c 'grep card <
 # ---------------------------------------------------------------------------
 gpu_granted() { gpu_host_new; gpu_box dev Stopped virtual-machine user-1001; gpu_box two Stopped virtual-machine user-1001; gpu_box dev Stopped virtual-machine user-1002; gpu_box ci Stopped virtual-machine user-1002; }
 gpu_may() { local p; for p in "$GH"/proj/*; do echo "${p##*/}=$(cat "$p/gpu")"; done | paste -sd' '; }
-as_user() { local INCUS_PROJECT="user-$1"; export INCUS_PROJECT; shift; GROUPS_NOW=incus FAKE_NO_SUDO=1 g "$@"; }
-gpu_granted; GROUPS_NOW=incus
-check "gpu give: a granted user's box, by who has sudo and no more" 0 "user-1001/two has the card 08:00.0" g gpu give two
-check "gpu give: ...in its project" 0 "vfio-pci vfio-pci 1 user-1001/two:gpu" gpu_state
+as_user() { local UID_NOW="$1"; shift; GROUPS_NOW=incus FAKE_NO_SUDO=1 g "$@"; }
+gpu_granted; GROUPS_NOW=incus; UID_NOW=1001
+check "gpu give: a granted user with sudo names their own box as ever" 0 "box: two has the card 08:00.0" g gpu give two
+check "gpu give: ...in their project" 0 "vfio-pci vfio-pci 1 user-1001/two:gpu" gpu_state
 check "gpu give: ...which may have cards now, and no other" 0 "user-1001=allow user-1002=block" gpu_may
 check "gpu give: ...opened before the device, after the claim" 0 "/sys/bus/pci/drivers_probe>incus project set>incus config device add" gpu_order '/sys/bus/pci/drivers_probe|incus project set|incus config device add'
-check "gpu: ...listed with the project" 0 "user-1001/two      stopped" g gpu
-unset GROUPS_NOW
+check "gpu: ...listed as they know it" 0 " two                stopped" g gpu
+check "gpu give: somebody else's box is not taken by its name alone" 1 "box:   box gpu give user-1002/ci" g gpu give ci --restart
+check "gpu give: ...changing nothing" 0 "" gpu_untouched
+check "gpu give: ...what is on two sides is their own" 0 "box: dev has the card" g gpu give dev
+check "gpu give: ...really" 0 "vfio-pci vfio-pci 1 user-1001/dev:gpu" gpu_state
+unset GROUPS_NOW UID_NOW
+check "gpu: an admin sees whose it is" 0 "user-1001/dev      stopped" g gpu
 check "gpu give: ...what that opens is said" 0 "the user of user-1002 can attach any graphics card of this host" g gpu give user-1002/ci
 check "gpu give: ...a move between projects closes the one that it leaves" 0 "user-1001=block user-1002=allow" gpu_may
-check "gpu give: a name that two projects have" 2 "dev is in more than one project. Say which: user-1001/dev user-1002/dev" g gpu give dev
+gq gpu give user-1001/two
+check "gpu give: ...closed before the other gets it" 0 "incus config device remove>incus project set local:user-1002 restricted.devices.gpu block>incus project set local:user-1001 restricted.devices.gpu allow>incus config device add" \
+  gpu_order 'incus (config device (add|remove)|project set [^ ]* restricted.devices.gpu [a-z]+)'
+check "gpu give: a bare name is no other project's box, for an admin too" 1 "box:   box gpu give user-1001/dev" g gpu give dev
+check "gpu give: ...every one is named" 1 "box:   box gpu give user-1002/dev" g gpu give dev
 check "gpu give: ...changing nothing" 0 "" gpu_untouched
-check "gpu give: ...said which" 0 "user-1002/ci has 08:00.0 no more" g gpu give user-1001/dev
+check "gpu give: ...said which" 0 "user-1001/two has 08:00.0 no more" g gpu give user-1001/dev
 gpu_box ci Stopped
-check "gpu give: ...in the default project too" 2 "Say which: default/ci user-1002/ci" g gpu give ci
-check "gpu give: ...said which" 0 "ci has the card" g gpu give default/ci
+check "gpu give: ...with one of that name of their own, it is that" 0 "box: ci has the card" g gpu give ci
 check "gpu give: ...no granted project may then" 0 "user-1001=block user-1002=block" gpu_may
 check "gpu give: ...and back" 0 "user-1001/dev has the card" g gpu give user-1001/dev
 check "gpu: the user starts it" 0 "started dev" as_user 1001 start dev
@@ -14793,7 +14865,7 @@ check "gpu take: ...really" 0 "user-1001=block user-1002=block" gpu_may
 check "gpu take: ...the box runs again" 0 Running cat "$GH/proj/user-1001/inst/dev/status"
 gq gpu give user-1001/two; mkdir "$GH/proj/user-1001/inst/two/snaps/old"; cp "$GH/proj/user-1001/inst/two/devices/"* "$GH/proj/user-1001/inst/two/snaps/old/"
 check "gpu: the user restores a snapshot of the time with the card" 0 "restored two to old" as_user 1001 restore two old --force
-check "gpu take: ...such a snapshot is named" 0 "these snapshots of user-1001/two still have it: old" g gpu take
+gq gpu take
 check "gpu: ...its restore is refused after that" 1 "nothing was changed" as_user 1001 restore two old --force
 gq gpu give user-1001/two; gpu_reboot; gpu_env modprobe nvidia-drm
 check "gpu: the user's start with the host's driver on the card" 1 "it is not kept for it" as_user 1001 start two
@@ -14824,6 +14896,92 @@ check "grant: ...really" 0 "user-1002=block" gpu_may
 # shellcheck disable=SC2016  # expands in there
 check "grant: an Incus that does not answer ends it" 1 "could not close the graphics cards" gpu_env FAKE_DEAD=1 bash -c 'user=u; project=user-1002; . "$1"' _ "$GT/host/grant-part.sh"
 check "gpu: nothing hung in all of this" 1 "" grep . "$GH/crimes"
+
+# What is in the way of closing a project is named, and the card stays with nobody.
+gpu_granted; gq gpu give user-1001/dev; as_user_does() { gpu_env FAKE_UID=1001 FAKE_GROUPS=incus "$GB/incus" "$@"; }
+as_user_does profile device add free gpu gpu gputype=physical pci=0000:08:00.0
+check "gpu take: a profile with a card is named" 1 'profile "free"' g gpu take
+check "gpu take: ...and the card is with nobody" 0 "vfio-pci vfio-pci 1 " gpu_state
+rm -r "$GH/proj/user-1001/profiles"
+check "gpu take: ...with that gone it goes on" 0 "the host has 08:00.0 again" g gpu take
+check "gpu take: ...and all is closed" 0 "user-1001=block user-1002=block" gpu_may
+mkdir -p "$GH/profiles/cards"; printf 'gputype=physical\npci=0000:08:00.0\ntype=gpu\n' > "$GH/profiles/cards/gpu"; echo cards > "$GH/inst/lab/profile"
+check "gpu: a card from a profile is not box's" 0 "given by hand" g gpu
+check "gpu take: ...and left alone, with the way" 1 "profile device remove <one of its profiles> gpu" g gpu take
+check "gpu: ...at a start it counts" 1 "it is not kept for it" g start lab
+echo Running > "$GH/inst/lab/status"
+check "rm: a card from a profile counts as well" 1 "box down lab" g rm lab --force
+gpu_granted; printf 'path=/x\ntype=disk\n' > "$GH/proj/user-1001/inst/dev/devices/gpu"
+check "gpu give: another device of that name is seen before a box stops" 1 "has another device that is called 'gpu'" g gpu give user-1001/dev --restart
+check "gpu give: ...changing nothing" 0 "" gpu_untouched
+rm "$GH/proj/user-1001/inst/dev/devices/gpu"
+check "gpu give: Incus refuses the device" 1 "nobody has 08:00.0 now" gpu_env FAKE_FAILS='config device add *' "$GT/bin/box" gpu give user-1001/dev
+check "gpu give: ...the project is closed again" 0 "user-1001=block user-1002=block" gpu_may
+gq gpu give user-1001/dev; mkdir "$GH/proj/user-1001/inst/dev/snaps/old"; cp "$GH/proj/user-1001/inst/dev/devices/"* "$GH/proj/user-1001/inst/dev/snaps/old/"; gq gpu take
+UID_NOW=1001 GROUPS_NOW=incus
+check "clone: a granted user keeps the data of such a snapshot, without the card" 0 "not taken along: gpu" gpu_clone dev/old
+unset UID_NOW GROUPS_NOW
+check "clone: ...really, in a project that is closed" 0 "root user-1001=block user-1002=block" bash -c 'echo $(ls "$1") "$2"' _ "$GH/proj/user-1001/inst/copy/devices" "$(gpu_may)"
+check "restore: ...in place it is refused, and that way is named" 1 "box new --name <new> --from dev/old" as_user 1001 restore dev old --force
+check "gpu tests: ...so it is by Incus itself, as the project is closed" 1 "GPU devices are forbidden" as_user_does snapshot restore dev old
+check "gpu tests: a granted user sees no other project" 1 "" bash -c 'grep user-1002 <<<"$1"' _ "$(as_user_does query "local:/1.0/instances?recursion=1&all-projects=true")"
+
+# ---------------------------------------------------------------------------
+# box gpu, while the user of a granted project acts: at each call that box makes to
+# Incus, in a run of its own. No run may report success with the card in a second
+# box, or with a project open that has no card.
+# ---------------------------------------------------------------------------
+gpu_before() {   # gpu_before <flow>: the host where it begins; every run gets a copy
+  local GH="$GW/before-$1"
+  gpu_granted; echo used > "$GH/proj/user-1001/inst/two/profile"; echo Running > "$GH/proj/user-1001/inst/dev/status"
+  case "$1" in
+    from) gq gpu give user-1002/ci ;;
+    take|move|same)
+      gq gpu give user-1001/dev --restart
+      mkdir "$GH/proj/user-1001/inst/dev/snaps/old"; cp "$GH/proj/user-1001/inst/dev/devices/"* "$GH/proj/user-1001/inst/dev/snaps/old/" ;;
+  esac
+}
+gpu_beside() {   # gpu_beside <flow> <what> <n>: 0 with one word, 1 with what is wrong, 9 when box made fewer calls
+  local GH="$GW/user-$1-${2//+/-}-$3" was="$GW/before-$1" does to="" rc=0 has p out l
+  cp -a "$was" "$GH"
+  while read -r l p; do ln -sfn "$GH${p#"$was"}" "$l"; done < <(find "$GH" -lname "$was/*" -printf '%p %l\n')
+  case "$1" in
+    give|from) does=(give user-1001/dev); to=user-1001/dev ;;
+    take) does=(take) ;;
+    move) does=(give user-1002/ci); to=user-1002/ci ;;
+    same) does=(give user-1001/two); to=user-1001/two ;;
+  esac
+  : > "$GH/crimes"; : > "$GH/calls"
+  out="$(gpu_env FAKE_USER="$3 $2" "$GT/bin/box" gpu "${does[@]}" --restart 2>&1)" || rc=$?
+  [ "$(grep -c x "$GH/calls")" -ge "$3" ] || { rm -rf "$GH"; return 9; }
+  has="$(gpu_env bash "$GT/host/gpu.sh" holders | awk -F'|' '$7 == "0000:08:00.0" { print $1 "/" $2 }' | paste -sd' ')"
+  if [ "$rc" -eq 0 ]; then
+    [ "$has" = "$to" ] || { echo "call $3: success, and the card is in: ${has:-none}"; return 1; }
+    for p in "$GH"/proj/*; do
+      [ "$(cat "$p/gpu")" = block ] || [[ "$to" == "${p##*/}/"* ]] || { echo "call $3: success, and ${p##*/} is open"; return 1; }
+    done
+  elif [ -n "$has" ] && [ "$(gpu_state | cut -d' ' -f1)" = nvidia ]; then echo "call $3: refused, with the host's driver on the card of $has"; return 1; fi
+  [ ! -s "$GH/crimes" ] || { echo "call $3: $(cat "$GH/crimes")"; return 1; }
+  if ! grep -qs '^did' "$GH/user"; then echo no; elif [ "$rc" -eq 0 ]; then echo fine; else echo refused; fi
+  [ -z "${GPU_SAYS:-}" ] || printf '%s\n' "== $1 $2 $3 rc $rc" "$out" >> "$GPU_SAYS"
+  rm -rf "$GH"
+}
+gpu_sweep() {   # gpu_sweep <flow> <what>: every call there is, four at once
+  local n=0 k o="$GW/sweep-$1-${2//+/-}" end="$GW/last-$1-${2//+/-}"
+  : > "$o"; [ -e "$GW/before-$1" ] || gpu_before "$1"
+  while [ ! -e "$end" ]; do
+    for k in 1 2 3 4; do
+      n=$((n + 1)); ( rc=0; w="$(gpu_beside "$1" "$2" "$n")" || rc=$?; case "$rc" in 0) echo "$w" >> "$o" ;; 9) : > "$end" ;; *) echo "BAD $w" >> "$o" ;; esac ) &
+    done; wait
+    [ "$n" -lt 80 ] || break
+  done
+  ! grep BAD "$o" || return 1
+  echo "$1, $2: $(grep -c . "$o") calls: $(grep -c no "$o") times Incus did not let the user, $(grep -c refused "$o") times box said so, $(grep -c fine "$o") times it came out right"
+}
+for k in "take copy" "move other-name" "same copy" "take profile"; do
+  # shellcheck disable=SC2086  # two words
+  check "gpu: the user acts beside it ($k)" 0 " times box said so" gpu_sweep $k
+done
 
 # doctor, teardown, uninstall.
 gpu_doctor() { ( gpu_env bash "$GT/drill/doctor.sh" 2>&1 | sed -n '/^Graphics cards/,/^$/p' ); }

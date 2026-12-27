@@ -454,7 +454,7 @@ echo "backups: allowed ('box export' rides them, #70)"
 if err="$(incus project set "$project" restricted.devices.gpu block 2>&1 </dev/null)"; then
   echo "graphics cards: none may be attached, but for one of 'box gpu give'"
 elif [[ "$err" == *"GPU devices are forbidden"* ]]; then
-  echo "NOTE: $user can attach any graphics card of this host, because an instance in $project has one:"
+  echo "NOTE: $user can attach any graphics card of this host, because an instance or profile in $project has one:"
   echo "        $err"
   echo "      A card of 'box gpu': closed again by 'box gpu take'. Any other: take the device off, then re-run."
 else
