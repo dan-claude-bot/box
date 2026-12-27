@@ -4095,6 +4095,8 @@ foreign_config() {
       if (in_snap) d -= 2
       part = in_snap ? at[3] : at[1]
       if (d == 1 && in_snap && k == "name") name[n] = v
+      # Incus deletes the one when it stops, and starts the other from saved memory.
+      if (d == 1 && (k == "ephemeral" || k == "stateful") && v != "false") { of[++m] = n; text[m] = k ": " v }
       if (d == 2 && part == "config" && !config_ok(k)) { of[++m] = n; text[m] = "config " k }
       if (d == 2 && part == "profiles" && in_snap && k != "box-profile") { of[++m] = n; text[m] = "profile " k }
       if (d == 2 && part == "devices") { dev[++q] = k; dev_of[q] = n }
@@ -4107,6 +4109,14 @@ foreign_config() {
     }' | strip_ansi
 }
 
+# The EXIT trap of an import. Incus may finish one that box no longer waits for,
+# and the file may have set it to start with this host.
+unchecked=""
+import_ended() {
+  [ -z "$unchecked" ] || echo "box: ended before '$unchecked' was checked. If it was imported (incus list), do not start it, and remove it: incus delete $unchecked" >&2
+  rm -rf -- ${own_conf:+"$own_conf"}
+}
+
 # Run between 'incus import' and everything that could start the instance. It
 # reads what Incus made, not the file's index.yaml: Incus takes the settings from
 # a second list inside the box's own directory, and the two can differ.
@@ -4114,8 +4124,10 @@ refuse_foreign_config() {   # $1 = instance, $2 = the volatile.uuid that the fil
   local t="$1" json found now left="It is still here, stopped, but may be set to start with this host"
   if ! json="$(bounded 60 incus query "/1.0/instances/$t?recursion=1&project=$(client_project)" </dev/null)" \
      || ! found="$(foreign_config <<<"$json")"; then
+    unchecked=""
     die "could not read what '$t' brought along, so it was not started. $left. Remove it: incus delete $t"
   fi
+  unchecked=""
   [ -n "$found" ] || return 0
   {
     echo "box: this file configures more than box does, and it could reach this host:"
@@ -4152,10 +4164,15 @@ cmd_import() {
   # because pipefail would otherwise kill the script on a non-tarball with
   # tar's status instead of reaching the die below that names the problem.
   local embedded index
-  index="$(tar -xOf "$file" backup/index.yaml 2>/dev/null || true)"
-  embedded="$(awk '$1 == "name:" { print $2; exit }' <<<"$index")"
+  # --force-local: a ':' in the path is no host's name.
+  index="$(tar --force-local -xOf "$file" backup/index.yaml 2>/dev/null || true)"
+  embedded="$(sed -n 's/^name: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' <<<"$index" | head -n1)"
   [ -n "$embedded" ] || die "$file is not an incus/box export (no backup/index.yaml inside)"
   local target="${name:-$embedded}"
+  # What Incus allows in a name, asked before it is used or printed: the file may
+  # be a stranger's.
+  [[ "$target" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] \
+    || die "$(printf '%q' "${target:0:80}") is not a name for a box: letters, digits and '-', at most 63. Name it: box import $file --name <new>"
   # Import is a mint too, and the reserved word binds every door that can put
   # a name on this host — including the artifact's own embedded one, which no
   # --name was given to override.
@@ -4215,7 +4232,7 @@ cmd_import() {
   # box having asserted anything about it first.
   local blocked=""
   if [ "$force" -ne 1 ] && [ "$(box_tier)" = restricted ]; then
-    blocked="$(artifact_lowlevel_keys <<<"$index")"
+    blocked="$(artifact_lowlevel_keys <<<"$index" | strip_ansi)"
   fi
   if [ -n "$blocked" ]; then
     local nkeys noun; nkeys="$(printf '%s\n' "$blocked" | wc -l)"
@@ -4270,7 +4287,11 @@ cmd_import() {
   # own pool is usually 'default', which the grant holds at zero.
   local ipool; ipool="$(box_grant_pool)"
   local istore=(); [ -z "$ipool" ] || istore=(--storage "$ipool")
-  if [ -n "$name" ]; then incus import "${istore[@]}" "$file" "$name"; else incus import "${istore[@]}" "$file"; fi
+  # Always by the name that is checked next: which one Incus would read out of
+  # the file is the file's to say. If box ends before the check, it says so.
+  unchecked="$target"
+  trap import_ended EXIT
+  incus import "${istore[@]}" "$file" "$target" || { unchecked=""; exit 1; }
   refuse_foreign_config "$target" "$(awk '$1 == "volatile.uuid:" { print $2; exit }' <<<"$index")"
   # Re-stamp the boundary tag. user.* keys ride inside the artifact, so a box
   # export brings its template/user stamps back on its own, and a legacy

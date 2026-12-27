@@ -4929,7 +4929,7 @@ unlimited() {
        on && !/^ *#/ && !/(echo|die|agent_forensics) .*incus/ && /(^|[ (])incus [a-z]/ && !/bounded [^ ]+ incus / { sub(/^ +/, ""); print }' "$BOX"
 }
 unlimited_count() { unlimited | wc -l; }
-limits_missing() { unlimited | grep -vE '^(incus copy |if incus config show |if \[ -n .*incus import |if ! incus exec .*cloud-init status --wait)'; }
+limits_missing() { unlimited | grep -vE '^(incus copy |if incus config show |incus import |if ! incus exec .*cloud-init status --wait)'; }
 check "new, import: every other call on the way to the handover has a limit (#307)" 1 "" limits_missing
 check "new, import: ...and those four are the ones the source has (#307)" 0 "4" unlimited_count
 # The doors of 'box expose' stay with the source (#311).
@@ -6224,7 +6224,7 @@ case "$*" in
     key="$*"; key="${key##* }"
     awk -v k="$key" '$1 == k { $1 = ""; sub(/^ /, ""); print }' "$FAKE_CFG" ;;
   # What Incus made of the file, in the client's own layout.
-  "query /1.0/instances/"*) cat "${FAKE_INSTANCE:-$PLAIN_INSTANCE}" ;;
+  "query /1.0/instances/"*) [ -z "${FAKE_QUERY_HANGS:-}" ] || exec sleep 20; cat "${FAKE_INSTANCE:-$PLAIN_INSTANCE}" ;;
   "delete "*) [ -z "${FAKE_DELETE_FAILS:-}" ] || { echo "Error: Instance has delete protection enabled" >&2; exit 1; } ;;
   # The profile list the artifact rode in with. Default: already on the
   # contract, so no re-home. FAKE_ART_PROFILES drives the artifacts that are
@@ -7063,6 +7063,42 @@ check "import: ...nor when Incus gives no answer" 1 "so it was not started" unre
 check "import: ...no start at all" 0 "0" calls start
 forced() { instance_json container "config['raw.lxc'] = 'x'" > "$IWORK/instance.json"
            FAKE_INSTANCE="$IWORK/instance.json" importbox "$CLOG" "" box-profile box-profile 1 --force; }
+check "import: a box that goes when it stops is refused" 1 "  ephemeral: true" carries "i['ephemeral'] = True"
+check "import: ...and one that would start from saved memory" 1 "snapshot authed: stateful: true" carries "s2['stateful'] = True"
+# The name in the file. Incus reads the one at the top level.
+named_art() { printf '%b' "$1" > "$IWORK/profile-art/backup/index.yaml"; tar -czf "$IWORK/named.tar.gz" -C "$IWORK/profile-art" backup/index.yaml; }
+decoy() { named_art 'x-note:\n  name: decoy\nname: evil\npool: default\n'
+          instance_json container "config['raw.lxc'] = 'x'" > "$IWORK/instance.json"
+          FAKE_INSTANCE="$IWORK/instance.json" importfile "$CLOG" "$IWORK/named.tar.gz"; }
+check "import: a second 'name:' in the file does not lead box to another box" 1 "config raw.lxc" decoy
+check "import: ...the one that Incus makes is the one that is read" 0 "" grep -q '^incus query /1.0/instances/evil?' "$CLOG"
+check "import: ...and box names it to Incus itself" 0 "" grep -q '^incus import .*named.tar.gz evil ' "$CLOG"
+for n in 'a\033]0;x\007' '-x' '../x' 'a b' "$(printf 'a%.0s' {1..64})"; do
+  named_art "name: $n\n"
+  check "import: a name that is none is refused (${n:0:12})" 1 "is not a name for a box" importfile "$CLOG" "$IWORK/named.tar.gz"
+  # shellcheck disable=SC2016  # $1 expands in the child shell
+  check "import: ...before Incus has it, and printed harmlessly (${n:0:12})" 1 "" bash -c 'grep "^incus import" "$1" || LC_ALL=C grep -v "—" "$1.out" | LC_ALL=C grep "[^[:print:]]"' _ "$CLOG"
+done
+named_art 'name: "on"\n'
+check "import: a name that YAML has to quote" 0 "imported on" importfile "$CLOG" "$IWORK/named.tar.gz"
+mv "$IWORK/named.tar.gz" "$IWORK/a:b.tar.gz"
+colon() { (cd "$IWORK" && importfile "$CLOG" a:b.tar.gz); }
+named_art 'name: 2nd-box\n'
+check "import: a name that begins with a digit" 0 "imported 2nd-box" importfile "$CLOG" "$IWORK/named.tar.gz"
+rm "$IWORK/named.tar.gz"
+check "import: a file with a colon in its name" 0 "imported on" colon
+named_art 'name: work\nconfig:\n  volatile.a\033]0;x\007: 1\n'
+keys_shown() { SHIM_PREFIX="$RESTRICTED" importfile "$CLOG" "$IWORK/named.tar.gz" | od -An -c | grep -c 033; }
+check "import: the keys that the restricted tier is shown are printed harmlessly" 1 "0" keys_shown
+# Ended between the import and the check.
+cut_short() { FAKE_QUERY_HANGS=1 importbox "$CLOG" "" & local p=$! i
+  for i in {1..50}; do grep -q '^incus query' "$CLOG" && break; sleep 0.1; done
+  pkill -TERM -f "$BOX import $PROFILE_ARTIFACT"; wait "$p"; }
+check "import: one that is ended before the check says what to do" 143 "ended before 'work' was checked" cut_short
+import_whole() { importbox "$CLOG" "" | grep -c "ended before"; }
+check "import: ...one that went through does not" 1 "0" import_whole
+incus_refuses() { importbox "$CLOG" "" gone box-profile | grep -c "ended before"; }
+check "import: ...nor one that Incus refused" 1 "0" incus_refuses
 check "import: --force does not skip this" 1 "config raw.lxc" forced
 escapes() { printf 'user.box.origin mint\033]0;x\007\n' > "$IWORK/esc.cfg"; box_cfg_of "$IWORK/esc.cfg"; }
 box_cfg_of() { (eval "$(sed -n '/^strip_ansi()/,/^}/p;/^box_cfg()/p' "$BOX")"; FAKE_INCUS_LOG=/dev/null FAKE_CFG="$1" PATH="$ISHIM:$PATH" box_cfg work user.box.origin | od -An -c); }

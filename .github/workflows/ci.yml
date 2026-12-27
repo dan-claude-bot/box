@@ -265,7 +265,8 @@ jobs:
           sudo box export keeper /tmp/keeper.tar.gz
           sudo test -s /tmp/keeper.tar.gz
           sudo box rm keeper --force
-          sudo box import /tmp/keeper.tar.gz --name keeper2 | tee /tmp/import.log
+          sudo box import /tmp/keeper.tar.gz --name keeper2 > /tmp/import.log
+          cat /tmp/import.log
           grep -qx 'box: not taken along: expose-8092' /tmp/import.log
           test "$(sudo incus config get keeper2 user.box)" = 1
           # Importing is minting: the artifact carried keeper's id, and the box
