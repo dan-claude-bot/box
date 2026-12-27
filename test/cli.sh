@@ -3013,6 +3013,17 @@ check "grant: ...and DOES roll the 'incus' membership back (this run added it)" 
 check "grant: ...while refusing to call that rollback a lockout" 1 "closed incus-user's socket, NOT" \
   rungrant "users incus-admin" "$W99/f3" FAKE_FAIL_NARROW=1
 
+# An 'id' that gives no answer after the removal is not a removal seen.
+mkdir "$W99/noid"
+cat > "$W99/noid/id" <<'SHIM'
+#!/usr/bin/env bash
+case "$*" in -nG*) ! grep -qs 'gpasswd -d' "$FAKE_STATE/sudo.log" || exit 1 ;; esac
+exec "$SHIMDIR/id" "$@"
+SHIM
+chmod +x "$W99/noid/id"
+check "grant: a rollback that cannot be checked is not called done" 1 "ROLLBACK INCOMPLETE" \
+  rungrant "users" "$W99/f4" FAKE_FAIL_NARROW=1 SHIMDIR="$SHIMDIR" PATH="$W99/noid:$GSHIM:$SHIMDIR:$PATH"
+
 # --- revoke, the mirror: it cannot take what it never gave ------------------
 # BOX_YES=1 throughout: --purge is destructive and refuses without a terminal
 # to confirm on, and this suite has none. It changes nothing for a bare revoke.
