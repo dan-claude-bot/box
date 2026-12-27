@@ -702,7 +702,7 @@ EOF
     cp) cat <<'EOF'
 Copy one file or directory between the host and a box, scp-style: exactly one
 side is <box>:<path>, the other a host path. Directories copy recursively. It
-rides 'incus file push/pull' on the host socket — no SSH, no inbound route.
+rides the host's Incus socket — no SSH, no inbound route.
 
 As root by default (#291): a relative or ~ remote path resolves against /root,
 and pushed files are owned root:root. With --user NAME (which must exist in the
@@ -714,13 +714,15 @@ A directory copied onto an existing directory lands inside it; onto a missing
 path it becomes that path, under any name, as with scp. A host path with a
 colon is written ./a:b.
 
+What comes out of a box is checked before it lands: it keeps the name you asked
+for, and a device, a fifo or a symlink that points outside the copied tree is
+refused, with the link's name. To copy a symlink, name what it points to.
+
 '-' as the host side is stdin or stdout, for one file.
 
 A shared tenant's members (box --as) use the same grammar, directories too: box
 reads and writes the host side AS THE MEMBER, before sudo, and hands the service
-only a tar stream, so the service never touches a host path for them (#287). A
-pulled stream is checked before it lands: one top entry, no absolute or '..'
-path, no symlink pointing outside the copied tree.
+only a tar stream, so the service never touches a host path for them (#287).
 
   box cp ./notes.md work:                  # → /root/notes.md
   box cp --user ops ./dist work:proj/dist  # → ~ops/proj/dist, owned by ops
@@ -1261,6 +1263,77 @@ show_help() {   # "" → general help
   esac
 }
 
+# The way out of a box for every copy: <command...> writes a tar stream, and one
+# entry of it lands as $final. What sends the stream is the box, and a box is
+# untrusted, so it is unpacked and judged in a private directory first. That is
+# also why it is not 'incus file pull': in a VM the guest runs the file server,
+# and a name sent first as a symlink and then as a file is written THROUGH the
+# link, onto any file of whoever copies.
+cp_land() {   # cp_land <the name it must have, or ''> <final> <command...>
+  local want="$1" final="$2" parent; shift 2
+  parent="$(dirname -- "$final")"
+  if [ -d "$final" ] && [ ! -L "$final" ]; then
+    echo "box: $final already exists as a directory — remove it or pick another destination" >&2; return 1
+  fi
+  # The mv below would put a file in the place of /dev/null, too.
+  if [ -e "$final" ] && [ ! -f "$final" ]; then
+    echo "box: $final exists and is not a file — pick another destination, or '-' for stdout" >&2; return 1
+  fi
+  # tmp is global: the trap runs after this function, also on ^C. The chmod is
+  # for directories the box sent read-only. The incus client's private config
+  # directory goes too, as there is only one EXIT trap.
+  tmp="$(mktemp -d "$parent/.box-cp.XXXXXXXX")" || return 1
+  trap 'chmod -R u+rwx -- "$tmp" 2>/dev/null || true; rm -rf -- "$tmp" ${own_conf:+"$own_conf"}' EXIT
+  "$@" > "$tmp/stream.tar" || return $?
+  # One top entry, no absolute path, no '..', nothing outside that entry: checked
+  # by NAME before anything is written, and by link target after it is unpacked.
+  local names top n
+  names="$(tar -tf "$tmp/stream.tar")" || { echo "box: the box sent an unreadable archive" >&2; return 1; }
+  top="${names%%$'\n'*}"; top="${top%%/*}"
+  case "$top" in ""|.|..) echo "box: refusing the archive: no single top entry" >&2; return 1 ;; esac
+  while IFS= read -r n; do
+    case "$n" in
+      /*|..|../*|*/../*|*/..) echo "box: refusing the archive: unsafe path '$n'" >&2; return 1 ;;
+      "$top"|"$top"/*) ;;
+      *) echo "box: refusing the archive: '$n' is outside '$top'" >&2; return 1 ;;
+    esac
+  done <<<"$names"
+  mkdir -- "$tmp/x"
+  # --no-same-permissions: no setuid or setgid bits, also when root copies.
+  tar -xf "$tmp/stream.tar" -C "$tmp/x" --no-same-owner --no-same-permissions || { echo "box: could not unpack what the box sent" >&2; return 1; }
+  # Read again, as the list above writes a name like 'é' or 'a\b' escaped.
+  top="$(ls -A -- "$tmp/x")"
+  if [ -n "$want" ] && [ "$top" != "$want" ]; then
+    printf "box: refusing the archive: it holds %q, not %q — to take it anyway, name a destination that does not exist yet\n" "$top" "$want" >&2; return 1
+  fi
+  if [ -L "$tmp/x/$top" ]; then
+    printf "box: %q is a symlink in the box — name what it points to\n" "$top" >&2; return 1
+  fi
+  # A directory without its w bit cannot be moved, except by root.
+  [ ! -d "$tmp/x/$top" ] || chmod u+w -- "$tmp/x/$top" || return 1
+  # Judged under a name the box cannot know: '../<its own name>/x' points inside
+  # here, and at a neighbour once the tree has another name.
+  local tree="$tmp/${tmp##*/}" special link to
+  mv -T -- "$tmp/x/$top" "$tree" || return 1
+  # Written out whole, then judged: a directory that cannot be read is refused too.
+  if ! special="$(find "$tree" ! -type f ! -type d ! -type l)" \
+     || ! find "$tree" -type l -print0 >"$tmp/links" \
+     || ! xargs -0r realpath -mz -- <"$tmp/links" >"$tmp/targets"; then
+    echo "box: refusing the archive: could not read all of it" >&2; return 1
+  fi
+  if [ -n "$special" ]; then
+    echo "box: refusing the archive: it holds a device, a fifo or a socket" >&2; return 1
+  fi
+  tree="$(realpath -- "$tree")" || return 1
+  while IFS= read -r -d '' link && IFS= read -r -d '' to <&3; do
+    case "$to" in "$tree"|"$tree"/*) continue ;; esac
+    printf "box: refusing the archive: a symlink in it points outside the copied tree: %q -> %q\n" \
+      "$top/${link#"$tmp/${tmp##*/}/"}" "$(readlink -- "$link")" >&2
+    return 1
+  done <"$tmp/links" 3<"$tmp/targets"
+  mv -fT -- "$tree" "$final" || return 1
+}
+
 # --- box --as NAME cp: the member's half (#278, #287) -------------------------
 # Runs as the MEMBER. Push: tar the host path and pipe it to the service's
 # 'cp --tar-in'. Pull: take the service's 'cp --tar-out' stream into a fresh
@@ -1311,48 +1384,7 @@ as_cp() {
     case "$want" in ""|"~") want="${opts[1]:-root}" ;; esac
     final="${parent%/}/$want"
   fi
-  # tmp is global: the trap runs after this function, also on ^C. The chmod is
-  # for directories the box sent read-only.
-  tmp="$(mktemp -d "$parent/.box-cp.XXXXXXXX")" || return 1
-  trap 'chmod -R u+rwx -- "$tmp" 2>/dev/null || true; rm -rf -- "$tmp"' EXIT
-  "${svc[@]}" --tar-out "$bside" > "$tmp/stream.tar" || return $?
-  # The stream comes from a box, and a box is untrusted: one top entry, no
-  # absolute path, no '..', nothing outside that entry — checked by NAME before
-  # anything is written, and by link target after it lands in the private dir.
-  local names top n
-  names="$(tar -tf "$tmp/stream.tar")" || { echo "box: the box sent an unreadable archive" >&2; return 1; }
-  top="${names%%$'\n'*}"; top="${top%%/*}"
-  case "$top" in ""|.|..) echo "box: refusing the archive: no single top entry" >&2; return 1 ;; esac
-  while IFS= read -r n; do
-    case "$n" in
-      /*|..|../*|*/../*|*/..) echo "box: refusing the archive: unsafe path '$n'" >&2; return 1 ;;
-      "$top"|"$top"/*) ;;
-      *) echo "box: refusing the archive: '$n' is outside '$top'" >&2; return 1 ;;
-    esac
-  done <<<"$names"
-  if [ -n "$want" ] && [ "$top" != "$want" ]; then
-    echo "box: refusing the archive: it holds '$top', not '$want' — to take it anyway, name a destination that does not exist yet" >&2; return 1
-  fi
-  mkdir -- "$tmp/x"
-  # --no-same-permissions: no setuid or setgid bits, also when root copies.
-  tar -xf "$tmp/stream.tar" -C "$tmp/x" --no-same-owner --no-same-permissions || { echo "box: could not unpack what the box sent" >&2; return 1; }
-  # Read whole, then judged: piped into grep -q, find dies of the first match
-  # and the bad link passes. A directory that cannot be read is refused too.
-  local links special
-  if ! links="$(find "$tmp/x" -type l -printf '%l\n')" \
-     || ! special="$(find "$tmp/x" ! -type f ! -type d ! -type l)"; then
-    echo "box: refusing the archive: could not read all of it" >&2; return 1
-  fi
-  if [ -n "$special" ]; then
-    echo "box: refusing the archive: it holds a device, a fifo or a socket" >&2; return 1
-  fi
-  if LC_ALL=C grep -qE '^/|(^|/)\.\.(/|$)' <<<"$links"; then
-    echo "box: refusing the archive: a symlink in it points outside the copied tree" >&2; return 1
-  fi
-  if [ -d "$final" ] && [ ! -L "$final" ]; then
-    echo "box: $final already exists as a directory — remove it or pick another destination" >&2; return 1
-  fi
-  mv -fT -- "$tmp/x/$top" "$final" || return 1
+  cp_land "$want" "$final" "${svc[@]}" --tar-out "$bside" || return $?
   echo "box: copied $bside → $final"
 }
 
@@ -1392,7 +1424,8 @@ if [ -z "${INCUS_CONF:-}" ] && [ ! -w "${HOME:-/nonexistent}" ]; then
   INCUS_CONF="$(mktemp -d "${TMPDIR:-/tmp}/box-incus.XXXXXXXX")" \
     || die "no writable home and no private temp dir for the incus client — set INCUS_CONF"
   export INCUS_CONF
-  trap 'rm -rf -- "$INCUS_CONF"' EXIT
+  own_conf="$INCUS_CONF"
+  trap 'rm -rf -- "$own_conf"' EXIT
 fi
 
 # Acting AS a shared tenant (#287): this process runs as a shared service user
@@ -3475,13 +3508,12 @@ cmd_exec() {
 
 # --- cp (#278, amended for #291): scp for boxes, over the Incus socket ------
 #
-# 'incus file push/pull', dressed: one side is <box>:<path>, the other a host
-# path. The entry model is exec's — root by default (paths against /root,
-# files root:root), --user NAME opt-in and refusing a missing NAME before
-# anything moves, never a root fallback. A remote ~ is expanded HERE against
-# the guest's passwd home, so the host shell and the host's $HOME never see
-# it. Never 'incus exec … cat': the only exec calls are the passwd lookup,
-# a directory probe and the chown of a pushed tree.
+# 'incus file push' on the way in, a checked tar stream on the way out (cp_land
+# says why). One side is <box>:<path>, the other a host path. The entry model is
+# exec's — root by default (paths against /root, files root:root), --user NAME
+# opt-in and refusing a missing NAME before anything moves, never a root
+# fallback. A remote ~ is expanded HERE against the guest's passwd home, so the
+# host shell and the host's $HOME never see it.
 #
 # A side names a box when it starts with an Incus instance name and a colon
 # before any slash — scp's rule, so './a:b' and '/x/a:b' stay host paths.
@@ -3636,40 +3668,33 @@ cmd_cp() {
   local rsrc="${abs%/}"
   [ -n "$rsrc" ] || usage_error "cp: refusing to copy a box's whole / to the host"
   name="${rsrc##*/}"
+  case "$name" in .|..) usage_error "cp: name a file or directory to copy, not '$rpath'" ;; esac
   if [ "$hpath" = - ]; then
     # one remote FILE → stdout. A tree has no single byte stream.
     [ "$(cp_remote_kind "$inst" "$box" "$rsrc")" != d ] \
       || usage_error "cp: $box:$rsrc is a directory — stdout carries one file; tar it in the box first (box exec $box -- tar -C … -cf - …)"
     local otmp; otmp="$(mktemp -d "${TMPDIR:-/tmp}/box-cp-out.XXXXXXXX")" || die "no private temp dir for the pull"
-    cp_incus file pull -- "$inst$rsrc" "$otmp/f" || { rm -rf -- "$otmp"; exit 1; }
+    cp_land "" "$otmp/f" cp_tar_out "$rsrc" || { rm -rf -- "$otmp"; exit 1; }
     cat -- "$otmp/f" || { rm -rf -- "$otmp"; die "could not write to stdout"; }
     rm -rf -- "$otmp"
     echo "box: copied $box:$rsrc → stdout" >&2
     return 0
   fi
-  if [ "$(cp_remote_kind "$inst" "$box" "$rsrc")" = d ]; then
-    if [ -d "$hpath" ]; then
-      target="${hpath%/}/$name"
-      cp_incus file pull -r -- "$inst$rsrc" "$hpath" || exit 1
-    else
-      # Missing host path: it BECOMES the tree (scp's rule). incus pulls
-      # into a directory, so pull into a private one beside it, then move.
-      [[ "$hpath" != */ ]] || die "no such host directory: $hpath"
-      [ ! -e "$hpath" ] || die "$hpath exists and is not a directory — a directory cannot replace it"
-      parent="$(dirname -- "$hpath")"
-      [ -d "$parent" ] || die "no such host directory: $parent"
-      local tmp; tmp="$(mktemp -d "$parent/.box-cp.XXXXXXXX")"
-      cp_incus file pull -r -- "$inst$rsrc" "$tmp" || { rm -rf -- "$tmp"; exit 1; }
-      mv -- "$tmp/$name" "$hpath" || { rm -rf -- "$tmp"; die "could not move the pulled tree to $hpath"; }
-      rmdir -- "$tmp"
-      target="$hpath"
-    fi
-  else
-    if [ -d "$hpath" ]; then target="${hpath%/}/$name"; else target="$hpath"; fi
-    [[ "$target" != */ ]] || die "no such host directory: $hpath"
-    cp_incus file pull -- "$inst$rsrc" "$target" || exit 1
-  fi
+  # In a directory it lands under the name asked for, never one the box picks.
+  local want=""
+  if [ -d "$hpath" ]; then want="$name" target="${hpath%/}/$name"; else target="$hpath"; fi
+  [[ "$target" != */ ]] || die "no such host directory: $hpath"
+  [ -d "$(dirname -- "$target")" ] || die "no such host directory: $(dirname -- "$target")"
+  cp_land "$want" "$target" cp_tar_out "$rsrc" || exit 1
   echo "box: copied $box:$rsrc → $target"
+}
+
+# One path of the box $inst as a tar stream. tar's status 1 is a file that
+# changed while it was read, as a log does: it arrives as it was then.
+cp_tar_out() {   # cp_tar_out <absolute path in the box>
+  # shellcheck disable=SC2016  # expands inside the guest
+  incus exec "$inst" -- sh -c '[ -e "$1" ] || { echo "no such path in the box: $1" >&2; exit 3; }
+    cd "$(dirname "$1")" || exit 3; tar -cf - -- "$(basename "$1")" || [ $? -eq 1 ]' sh "$1" </dev/null
 }
 
 # The service's half of 'box --as NAME cp' (#278): a tar stream on stdin or
@@ -3699,8 +3724,7 @@ cp_stream_mode() {
   esac
   if [ "$cp_stream" = out ]; then
     local rsrc="${abs%/}"; [ -n "$rsrc" ] || usage_error "cp: refusing to copy a box's whole / to the host"
-    # shellcheck disable=SC2016  # expands inside the guest
-    incus exec "$inst" -- sh -c '[ -e "$1" ] || { echo "no such path in the box: $1" >&2; exit 3; }; cd "$(dirname "$1")" && exec tar -cf - -- "$(basename "$1")"' sh "$rsrc"
+    cp_tar_out "$rsrc"
     return
   fi
   # shellcheck disable=SC2016  # expands inside the guest

@@ -3212,11 +3212,11 @@ check "--user: an empty shell field becomes /bin/sh" 0 "SH=/bin/sh" rgshell "u:x
 check "--user: a nologin shell becomes /bin/sh, never \$SHELL=nologin" 0 "SH=/bin/sh" rgshell "u:x:1000:1000::/home/u:/usr/sbin/nologin"
 rm -f "$RGFN"
 check "shell --user on a box whose agent is down says so (exit 1), not 'no such user'" 1 "could not look up user 'claude' in work (is it running?)" user_down
-# --- box cp (#278, amended for #291): incus file push/pull, dressed ---------
+# --- box cp (#278, amended for #291) ----------------------------------------
 # A fake incus that knows one box 'work', one untagged instance 'vm', a guest
 # user 'ops' whose home is NOT /home/ops (/srv/ops, uid 1500, gid 1600), and
 # answers the directory probe from FAKE_REMOTE_DIRS. Every call is logged; a
-# 'file pull' writes what it was asked to, so the host side can be checked.
+# pull sends what it was asked for, so the host side can be checked.
 CPSHIM="$(mktemp -d)"; CPW="$(mktemp -d)"
 cat > "$CPSHIM/incus" <<'SHIM'
 #!/usr/bin/env bash
@@ -3229,11 +3229,13 @@ case "$*" in
   "exec work -- getent passwd "*) exit 2 ;;
   "exec work -- sh -c top="*) echo "${*: -1}/.box-cp.TEST"; [ -z "${FAKE_MADE:-}" ] || echo "$FAKE_MADE"; exit 0 ;;
   "exec work -- sh -c mv"*) exit 0 ;;
+  "exec work -- sh -c [ -e "*)   # a pull: the path as a tar stream
+    [ -z "${FAKE_PULL_FAIL:-}" ] || { echo "Error: not found" >&2; exit 1; }
+    n="${*: -1}"; n="${n##*/}"; t="$(mktemp -d)"; echo pulled > "$t/$n"
+    for d in ${FAKE_REMOTE_DIRS:-}; do [ "$d" != "${*: -1}" ] || { rm "$t/$n"; mkdir "$t/$n"; echo x > "$t/$n/inner"; }; done
+    tar -C "$t" -cf - -- "$n"; rm -rf "$t"; exit 0 ;;
   "exec work -- sh -c "*)
     for d in ${FAKE_REMOTE_DIRS:-}; do [ "$d" = "${*: -1}" ] && { echo d; exit 0; }; done; echo f; exit 0 ;;
-  "file pull "*) [ -z "${FAKE_PULL_FAIL:-}" ] || { echo "Error: not found" >&2; exit 1; } ;;&
-  "file pull -r -- "*) mkdir -p "${*: -1}/${5##*/}" && echo x > "${*: -1}/${5##*/}/inner"; exit 0 ;;
-  "file pull -- "*) echo pulled > "${*: -1}"; exit 0 ;;
   "file push "*) [ -z "${FAKE_PUSH_COPY:-}" ] || { a=("$@"); cp -- "${a[-2]}" "$FAKE_PUSH_COPY"; }; exit 0 ;;
 esac
 exit 0
@@ -3352,7 +3354,10 @@ D, F, L = tarfile.DIRTYPE, tarfile.REGTYPE, tarfile.SYMTYPE
 top = [("e", D, "", 0o755)]
 sent = {
     "hidden": top + [("e/d", D, "", 0), ("e/d/l", L, "/etc", 0o777)],
-    "newline": top + [("e/l", L, "ok\n../x", 0o777)],
+    "newline": top + [("e/l", L, "ok\n/../../x", 0o777)],
+    "asked": top + [("e/l", L, "../e/f", 0o777), ("e/f", F, "", 0o644)],
+    "via": top + [("e/a", D, "", 0o755), ("e/a/b", D, "", 0o755), ("e/s", L, "a/b", 0o777), ("e/a/l", L, "../s/../../../x", 0o777)],
+    "top": [("e", L, "notes.md", 0o777)],
     "bytes": top + [("e/l", L, "\udcff/../../x", 0o777)],
     "fifo": top + [("e/f", tarfile.FIFOTYPE, "", 0o644)],
     "setuid": top + [("e/s", F, "", 0o6755)],
@@ -3384,17 +3389,69 @@ check "cp --as: a link target that is not text is refused"      1 "points outsid
 check "cp --as: a fifo is refused"                              1 "a device, a fifo or a socket" evilcp fifo work:e out1
 check "cp --as: a file sent through an earlier link is refused" 1 "could not unpack" evilcp through work:e out1
 check "cp --as: a hard link to a file outside is refused"       1 "could not unpack" evilcp hardlink work:e out1
-check "cp --as: a name nobody asked for does not land in a directory" 1 "it holds '.bashrc', not 'notes.md'" \
+check "cp --as: a name nobody asked for does not land in a directory" 1 "it holds .bashrc, not notes.md" \
   evilcp renamed work:notes.md .
 check "cp --as: a refused read-only tree is cleaned up too"     1 "points outside" evilcp readonly work:e out1
 check "cp --as: ...nothing of all these landed" 1 "" \
   bash -c "ls -A '$AC/host' | grep -E '^(out1|landed|\.bashrc|\.box-cp)'"
+check "cp --as: a link out of the tree and back in by its own name is refused" 1 "points outside" evilcp asked work:e out1
+check "cp --as: a link that leaves by way of another link is refused" 1 "points outside" evilcp via work:e out1
+check "cp --as: a symlink by itself is refused, as it would point at a neighbour" 1 "is a symlink in the box" evilcp top work:e out1
+check "cp --as: ...none of these landed either" 1 "" test -e "$AC/host/out1" -o -L "$AC/host/out1"
 check "cp --as: a setuid file arrives" 0 "" evilcp setuid work:e out2
 check "cp --as: ...without the bit" 0 "[755]" stat -c '[%a]' "$AC/host/out2/s"
 (cd "$AC/host" && HANG=1 PATH="$AC/evilbin:$PATH" BOX_SHARE_BIN="$BOX" BOX_SHARE_DIR="$AC/shares" \
   timeout -s INT 3 "$BOX" --as svc cp work:e out3 >/dev/null 2>&1)
 check "cp --as: ^C comes while the private temp dir is there" 0 ".box-cp." cat "$AC/during"
 check "cp --as: ...and takes it away" 1 "" bash -c "ls -A '$AC/host' | grep '^\.box-cp'"
+
+# Plain 'box cp' out of a box: the same stream and the same checks. 'file pull'
+# is here as Incus 6.0.4 does it, which recreates every link as it is.
+cat > "$AC/pull" <<SHIM
+#!/usr/bin/env bash
+case "\$*" in
+  "exec work -- sh -c if "*) ;;
+  "exec work -- sh -c "*) [ -z "\${EVIL:-}" ] || exec cat "$AC/evil.tar" ;;
+  "file pull -r -- "*) exec cp -r --no-preserve=mode -P -- "$AC/root/\${4#work/}" "\$5" ;;
+  "file pull -- "*) exec cp -P -- "$AC/root/\${3#work/}" "\$4" ;;
+esac
+exec "$AC/bin/incus" "\$@"
+SHIM
+mkdir "$AC/plain"; mv "$AC/pull" "$AC/plain/incus"; chmod +x "$AC/plain/incus"
+pcp() { (cd "$AC/host" && umask 022 && env PATH="$AC/plain:$PATH" "$BOX" cp "$@"); }
+evilpcp() { python3 -I "$AC/mktar.py" "$AC/evil.tar" "$1" && EVIL=1 pcp "$2" "$3"; }
+G="$AC/root/root"; mkdir -p "$G/app/bin" "$G/app/lib" "$G/ro"
+echo run > "$G/app/lib/run"; ln -s ../lib/run "$G/app/bin/run"; ln -s lib/run "$G/app/first"
+ln -s /etc/hostname "$G/link"; echo ro > "$G/ro/f"; chmod 500 "$G/ro"; echo c > "$G/café"
+check "cp: a folder with a link to outside is refused" 1 "points outside the copied tree: evil/escape -> /etc" pcp work:evil plain1
+check "cp: ...also into a directory that is there" 1 "points outside" pcp work:evil back
+check "cp: ...and nothing of it landed" 1 "" bash -c "ls -A '$AC/host' '$AC/host/back' | grep -E 'plain1|evil|box-cp'"
+check "cp: links that stay in the folder arrive, with .. in them too" 0 "copied work:/root/app" pcp work:app app1
+check "cp: ...and lead where they led" 0 "run" cat "$AC/host/app1/bin/run"
+check "cp: a symlink by itself is refused, and box says what to name" 1 "is a symlink in the box" pcp work:link got2
+check "cp: ...also to stdout" 1 "is a symlink in the box" pcp work:link -
+check "cp: ...and no link is left on the host" 1 "" bash -c "ls -A '$AC/host' | grep -xE 'got2|link'"
+check "cp: a read-only folder arrives" 0 "copied work:/root/ro" pcp work:ro ro1
+check "cp: ...with what is in it" 0 "ro" cat "$AC/host/ro1/f"
+c_locale() { LC_ALL=C pcp work:café back; }
+check "cp: a name that is not ASCII arrives in the C locale" 0 "copied" c_locale
+check "cp: ...under that name" 0 "c" cat "$AC/host/back/café"
+check "cp: a file replaces the one that is there" 0 "hello" bash -c "$(declare -f pcp); AC='$AC' BOX='$BOX'; echo old > '$AC/host/old'; pcp work:notes.md old >/dev/null && cat '$AC/host/old'"
+check "cp: ...and not what a link of that name points to" 0 "mine" bash -c "$(declare -f pcp); AC='$AC' BOX='$BOX'
+  cd '$AC/host' && echo mine > victim && ln -s victim planted && pcp work:notes.md planted >/dev/null && cat victim"
+check "cp: a folder onto a folder of that name is refused" 1 "already exists as a directory" pcp work:evil "$AC/root/root"
+check "cp: a pipe as the destination is refused, not replaced" 1 "is not a file" bash -c "$(declare -f pcp); AC='$AC' BOX='$BOX'
+  mkfifo '$AC/host/pipe' && pcp work:notes.md pipe"
+check "cp: a path that is not in the box says so" 1 "no such path in the box: " pcp work:nothing got2
+for k in hidden newline bytes fifo through hardlink asked via top readonly; do
+  check "cp: a made-up stream is refused as with --as ($k)" 1 "" evilpcp "$k" work:e out4
+done
+check "cp: a name nobody asked for does not land in a directory" 1 "it holds .bashrc, not notes.md" evilpcp renamed work:notes.md .
+check "cp: ...and none of them left anything" 1 "" bash -c "ls -A '$AC/host' | grep -E '^(out4|landed|\.bashrc|\.box-cp)'"
+# A log that grows while tar reads it: tar says so and exits 1.
+mkdir "$AC/busy"; printf '#!/bin/sh\n%s "$@"; [ "$1" != -cf ] || exit 1\n' "$(command -v tar)" > "$AC/busy/tar"; chmod +x "$AC/busy/tar"
+growing() { PATH="$AC/busy:$PATH" pcp work:notes.md grew; }
+check "cp: a file that changes while it is read arrives" 0 "copied" growing
 chmod -R u+rwx "$AC"
 rm -rf "$AC"
 check "cp: a relative remote path resolves against /root" 0 "work:/root/a/b.md" cpbox "$CPL" cp notes.md work:a/b.md
@@ -3431,17 +3488,16 @@ check "cp: ...then moved into place and the private dir removed" 0 "" \
   grep -qF '[mv -- "$1/$2" "$3" && rmdir -- "$1"] [sh] [/root/.box-cp.TEST] [dist] [/root/other]' "$CPL"
 check "cp: ...and owned by the entry user" 0 "" grep -qF '[chown] [-R] [-h] [--] [0:0] [/root/other]' "$CPL"
 check "cp: box → host, a file" 0 "copied work:/root/out.log → got.log" cpbox "$CPL" cp work:out.log got.log
-check "cp: ...through incus file pull" 0 "" grep -qFx 'incus [file] [pull] [--] [work/root/out.log] [got.log]' "$CPL"
+check "cp: ...and never through incus file pull, which follows links" 1 "" grep -qF '[file] [pull]' "$CPL"
 check "cp: ...and it landed" 0 "pulled" cat "$CPW/got.log"
 mkdir -p "$CPW/into"
 check "cp: box → host into an existing directory" 0 "into/report.pdf" cpbox "$CPL" cp work:/tmp/report.pdf into/
 pull_dir() { FAKE_REMOTE_DIRS=/root/tree cpbox "$CPL" cp work:tree back; }
 check "cp: box → host, a directory onto a missing path becomes it" 0 "copied work:/root/tree → back" pull_dir
-check "cp: ...pulled with -r" 0 "" grep -qF '[file] [pull] [-r] [--] [work/root/tree]' "$CPL"
 # shellcheck disable=SC2016  # expands in the child shell
 check "cp: ...the tree is at the named path, no temp dir left" 0 "x" bash -c 'cat "$1/back/inner" && ! ls -A "$1" | grep -q box-cp' _ "$CPW"
 pull_fail() { FAKE_REMOTE_DIRS=/root/tree FAKE_PULL_FAIL=1 cpbox "$CPL" cp work:tree back2; }
-check "cp: a failed pull says Incus's reason, prefixed, and leaves no temp dir" 1 "box: Error: not found" pull_fail
+check "cp: a failed pull says Incus's reason, and leaves no temp dir" 1 "Error: not found" pull_fail
 # shellcheck disable=SC2016  # expands in the child shell
 check "cp: ...nothing left behind" 1 "" bash -c 'ls -A "$1" | grep -qE "box-cp|back2"' _ "$CPW"
 check "cp --user: pulling resolves ~ against the user's home" 0 "work:/srv/ops/f.txt" cpbox "$CPL" cp --user ops 'work:~/f.txt' f.txt
