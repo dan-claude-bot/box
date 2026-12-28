@@ -1,5 +1,6 @@
-name: diag
+name: diag320
 on:
+  workflow_dispatch:
   push:
     branches: ["diag/320"]
 permissions:
