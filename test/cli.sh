@@ -5113,15 +5113,14 @@ check "clone sizing: ...and no root device the caller never asked for (#171 D1)"
 # shellcheck disable=SC2016  # $1 expands in the child shell, by design
 check "clone sizing: a flagless clone passes no sizes at all (#171 D1)" 1 "" \
   bash -c 'grep -m1 "^incus copy " "$1" | grep -qE " (-c limits|-d )"' _ "$CLONELOG"
-# The clone's own seed (#320): on the copy, so the first start has it, and only that.
-# The log has the call on two lines, as the value has two.
-clone_seed() { sed -n '/^incus copy /{N;p;q}' "$1" | sed 's/.*cloud-init\.user-data=//'; }
+# The clone's own seed (#320): on the copy, so the first start has it. The log has
+# spaces for its line ends.
+clone_seed() { copyline "$1" | sed 's/.*cloud-init\.user-data=//; s/ *$//'; }
 check "clone: gets a seed that only says that there are no users (#320)" 0 "" \
-  diff <(printf '#cloud-config\nusers: []\n') <(clone_seed "$CLONELOG")
+  test "$(clone_seed "$CLONELOG")" = '#cloud-config users: []'
 check "clone: ...also with the size flags (#320)" 0 "" \
-  diff <(printf '#cloud-config\nusers: []\n') <(clone_seed "$SIZELOG" | sed 's/ -c limits.*//')
-check "mint: a box from the plain image still installs its packages (#320)" 0 "package_update: true" \
-  grep -x 'package_update: true' "$MLOG"
+  test "$(clone_seed "$SIZELOG")" = '#cloud-config users: []'
+check "mint: a box from the plain image still installs its packages (#320)" 0 "package_update: true" launchline "$MLOG"
 
 # The pre-flight (D2). incus's copy.go does not merge a -d override onto a
 # profile-inherited device the way create.go does — it installs the override AS
@@ -9755,7 +9754,7 @@ check "probe ledger: a complete run's floor is the declared total" 0 "[95]" \
 
 # THE regression. A phase that never executed used to be invisible: the pass
 # count simply ended lower and exit 0 vouched for it.
-check "probe ledger: a phase that never ran is named, not silently dropped" 0 "C(0/11)" \
+check "probe ledger: a phase that never ran is named, not silently dropped" 0 "C(0/12)" \
   led "$FULL; PHASE_RAN[C]=0; printf '[%s]' \"\$(ledger_short)\""
 check "probe ledger: ...and one missing probe inside a phase is named too" 0 "B(46/47)" \
   led "$FULL; PHASE_RAN[B]=46; printf '[%s]' \"\$(ledger_short)\""
@@ -9767,15 +9766,15 @@ check "probe ledger: overshooting a phase is not a shortfall" 0 "[]" \
 # A declared skip is honest — it lowers the expectation by exactly its probes
 # and says so. The whole point is that the floor is never tuned down silently.
 check "probe ledger: a declared skip lowers the floor by its probes" 0 "[83]" \
-  led "$FULL; skipped C 11 'no isolation stack'; PHASE_RAN[C]=0; printf '[%s]' \"\$(ledger_expected)\""
+  led "$FULL; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; printf '[%s]' \"\$(ledger_expected)\""
 check "probe ledger: ...so a declared skip is not a shortfall" 0 "[]" \
-  led "$FULL; skipped C 11 'no isolation stack'; PHASE_RAN[C]=0; printf '[%s]' \"\$(ledger_short)\""
+  led "$FULL; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; printf '[%s]' \"\$(ledger_short)\""
 check "probe ledger: ...and it prints a SKIP line the record can carry" 0 "SKIP" \
-  led "skipped C 11 'no isolation stack'"
+  led "skipped C 12 'no isolation stack'"
 check "probe ledger: ...which lands in findings, not only on the terminal" 0 "SKIP: no isolation stack" \
-  led "skipped C 11 'no isolation stack' >/dev/null; printf '%s\n' \"\${findings[@]}\""
+  led "skipped C 12 'no isolation stack' >/dev/null; printf '%s\n' \"\${findings[@]}\""
 # An UNdeclared skip is still a shortfall. This is the line between the two.
-check "probe ledger: an undeclared skip of the same phase still reds" 0 "C(0/11)" \
+check "probe ledger: an undeclared skip of the same phase still reds" 0 "C(0/12)" \
   led "$FULL; PHASE_RAN[C]=0; printf '[%s]' \"\$(ledger_short)\""
 
 # DRILL_EXPECT raises the floor for an operator who knows the table is behind.
@@ -9905,7 +9904,7 @@ check "drill summary: a complete run reports 95/95 and EXITS 0" 0 "95/95 passed,
 check "drill summary: a phase that never ran EXITS NON-ZERO" 1 "the drill ran SHORT:" \
   run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=83"
 check "drill summary: ...naming the short phase, against the full denominator" 1 \
-  "short in: C(0/11)" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=83"
+  "short in: C(0/12)" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=83"
 check "drill summary: ...and the record carries 83/95, not a clean 83" 1 \
   "83/95 passed, 1 failed" run_summary "$COMPLETE; PHASE_RAN[C]=0; pass=83"
 # The verdict names both roads to a short phase, not just the commoner one.
@@ -9916,10 +9915,10 @@ check "drill summary: ...and does not diagnose 'never ran' as the only cause" 1 
 # but the run said which nine it was not going to emit, and why.
 check "drill summary: a declared skip lowers the floor and EXITS 0" 0 \
   "83/83 passed, 0 failed" \
-  run_summary "$COMPLETE; skipped C 11 'no isolation stack'; PHASE_RAN[C]=0; pass=83"
+  run_summary "$COMPLETE; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; pass=83"
 check "drill summary: ...and the SKIP survives into the findings block" 0 \
   "SKIP: no isolation stack" \
-  run_summary "$COMPLETE; skipped C 11 'no isolation stack'; PHASE_RAN[C]=0; pass=83"
+  run_summary "$COMPLETE; skipped C 12 'no isolation stack'; PHASE_RAN[C]=0; pass=83"
 
 # The other road to non-zero: nothing short, one thing genuinely failed. Both
 # roads have to work, and the second must not be reported as the first.
@@ -10406,18 +10405,18 @@ check "drill record: ...and says the judgement is the operator's to write" 0 \
 # where that fraction used to get written down as proof a release was drilled.
 check "drill record: a short run's denominator is the FLOOR, not what ran" 0 \
   "**83/95 passed" emit "pass=83; fail=0; PHASE_RAN[C]=0"
-check "drill record: ...and the short phase is named in it" 0 "C 0/11" \
+check "drill record: ...and the short phase is named in it" 0 "C 0/12" \
   emit "pass=83; fail=0; PHASE_RAN[C]=0"
 # A DECLARED skip is the honest half: the floor moves, and the record says which
 # probes were not expected and why — recorded as skipped, never as passing.
 check "drill record: a declared skip lowers the record's denominator" 0 \
-  "**83/83 passed" emit "pass=83; fail=0; PHASE_RAN[C]=0; skipped C 11 'no isolation stack' >/dev/null"
+  "**83/83 passed" emit "pass=83; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
 check "drill record: ...and the skip is recorded AS a skip, beside the failures" 0 \
   "- SKIP: no isolation stack" \
-  emit "pass=83; fail=0; PHASE_RAN[C]=0; skipped C 11 'no isolation stack' >/dev/null"
+  emit "pass=83; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
 check "drill record: ...and the waived probes are visible in the ledger line" 0 \
-  "11 waived by declared skips" \
-  emit "pass=83; fail=0; PHASE_RAN[C]=0; skipped C 11 'no isolation stack' >/dev/null"
+  "12 waived by declared skips" \
+  emit "pass=83; fail=0; PHASE_RAN[C]=0; skipped C 12 'no isolation stack' >/dev/null"
 check "drill record: failures land in it verbatim, uncoloured" 0 "- FAIL: the boundary held open" \
   emit "pass=86; fail=1; no 'the boundary held open' >/dev/null"
 check "drill record: a clean run says so rather than leaving a bare heading" 0 \
