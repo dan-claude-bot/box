@@ -1,0 +1,37 @@
+name: diag
+on:
+  push:
+    branches: ["diag/320"]
+permissions:
+  contents: read
+jobs:
+  clone:
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [before, after]
+        kind: [vm, container]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: bash test/debian-ctr.sh up
+      - name: install and setup-host
+        shell: bash test/debian-ctr.sh run {0}
+        run: |
+          [ ${{ matrix.code }} = after ] || cp test/box.before bin/box
+          BOX_YES=1 BOX_SKIP_SETUP_HOST=1 BOX_INSTALL_SOURCE="$GITHUB_WORKSPACE" bash install.sh
+          bash /opt/box/current/host/setup-host.sh
+      - name: the golden box
+        shell: bash test/debian-ctr.sh run {0}
+        run: box new --name golden --${{ matrix.kind }} --cpu 2 --memory 2GiB
+      - name: clone-offline
+        shell: bash test/debian-ctr.sh run {0}
+        run: bash /opt/box/current/drill/clone-offline.sh golden
+      - name: inside a clone
+        if: always()
+        shell: bash test/debian-ctr.sh run {0}
+        run: |
+          box new --name look --from golden --memory 1GiB
+          box wait-ready look --booted --timeout 900
+          incus exec look -- sh -c 'cloud-init status --long; hostname; cut -d: -f1,3 /etc/passwd | grep -E ":1[0-9]{3}$" || echo no users; systemctl is-active chrony; findmnt -no OPTIONS /tmp; cloud-init analyze blame | head -12; ls /var/lib/cloud/instances'
